@@ -2,9 +2,10 @@
 
     python3 scripts/export.py [--bump patch|minor|major] [--to opsquire/opsquire] [--dry]
 
-With --bump it first sets the new version here, as a GitHub-signed commit on main. Then it takes every tracked file
-of main, refuses unless the private word list (scripts/clean_text.py) is present and none of its words is in any file
-or in the release notes, refuses when the public main holds changes that no export made, and sends the files that
+With --bump it first sets the new version here, as a GitHub-signed commit on main. Then it takes every tracked file of
+main, refuses unless the private word list (scripts/clean_text.py) is present and none of its words is in any file, in
+the release notes or anywhere in the public repository's history (so a word listed later is caught), refuses when the
+public main holds merged pull requests not yet brought in here (by scripts/import_public.py), and sends the files that
 differ as GitHub-signed commits on the public main: one commit, or several parts when the change is too big for one
 request. The last commit carries the release notes, built from this repository's commits since the previous release,
 and names the commit it was exported from. The public repository's release workflow then tags and publishes that
@@ -26,8 +27,10 @@ import signed_commit
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLIC = "opsquire/opsquire"
-EXCLUDED: frozenset[str] = frozenset()
+EXCLUDED = frozenset({".github/dependabot.yml"})
 MARKER = "Exported from "
+FETCHED = "refs/public/main"
+IMPORTED = re.compile(r"^Imported from \S+@([0-9a-f]{40})$", re.M)
 PART_BYTES = 300_000
 
 
@@ -92,11 +95,24 @@ def gh_json(*args: str) -> object:
     return json.loads(signed_commit.run("gh", "api", *args))
 
 
-def public_head(to: str) -> tuple[str, str, bool]:
-    """The public main's head commit: its oid, its message, and whether it has a parent."""
-    head = gh_json(f"repos/{to}/commits/main")
-    assert isinstance(head, dict)
-    return str(head["sha"]), str(head["commit"]["message"]), bool(head.get("parents"))
+def outside(to: str) -> list[str]:
+    """The public main's commits after its newest export (or its first commit), oldest first."""
+    git("fetch", "-q", "--no-tags", f"https://github.com/{to}.git", f"+main:{FETCHED}")
+    out = []
+    for rec in git("log", "--first-parent", "--format=%H%x00%P%x00%B%x1e", FETCHED).split("\x1e"):
+        if not rec.strip():
+            continue
+        sha, parents, message = rec.lstrip("\n").split("\x00", 2)
+        if exported_from(message) or not parents:
+            break
+        out.append(sha)
+    return out[::-1]
+
+
+def pending(to: str) -> list[str]:
+    """The outside commits that no commit on this repository's main names as imported yet, oldest first."""
+    done = set(IMPORTED.findall(git("log", "--format=%B", "origin/main")))
+    return [sha for sha in outside(to) if sha not in done]
 
 
 def public_files(to: str, oid: str) -> dict[str, str]:
@@ -128,6 +144,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--bump", choices=["patch", "minor", "major"], help="set the next version here first")
     p.add_argument("--to", default=PUBLIC, help=f"the public repository (default {PUBLIC})")
     p.add_argument("--dry", action="store_true", help="show what would happen and change nothing")
+    p.add_argument(
+        "--notes-since",
+        metavar="REF",
+        help="the commit here the last release was exported from, when the one it names is gone (history rewritten)",
+    )
     a = p.parse_args(argv)
     try:
         if not clean_text.words():
@@ -137,11 +158,13 @@ def main(argv: list[str] | None = None) -> int:
         git("fetch", "-q", "origin", "main")
         if git("rev-parse", "HEAD").strip() != git("rev-parse", "origin/main").strip():
             raise ExportError("HEAD is not origin/main: only what is pushed to this repository's main goes out")
-        head, message, has_parent = public_head(a.to)
-        if exported_from(message) is None and has_parent:
+        todo = pending(a.to)
+        if todo:
             raise ExportError(
-                f"the public main ({head[:10]}) holds changes no export made: bring them into this repository first"
+                f"the public main holds {len(todo)} merged change(s) not brought in here yet "
+                f"({', '.join(sha[:10] for sha in todo)}): run scripts/import_public.py first"
             )
+        head = git("rev-parse", FETCHED).strip()
         version = release.current_version()
         if a.bump:
             version = release.bump(version, a.bump)
@@ -157,8 +180,18 @@ def main(argv: list[str] | None = None) -> int:
         if prior is None:
             notes = f"The first public release of opsquire.\n\n**Full changelog**: https://github.com/{a.to}/commits/{tag}\n"
         else:
-            notes = release.notes(tag, prior[0], release.commits_between(prior[1], ref), a.to)
-        bad = unclean(write, ours, [notes])
+            since = a.notes_since or prior[1]
+            if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{since}^{{commit}}"]).returncode:
+                raise ExportError(
+                    f"the public {prior[0]} was exported from {prior[1][:10]}, which is not in this repository (was "
+                    "its history rewritten?): pass --notes-since with the commit it became"
+                )
+            notes = release.notes(tag, prior[0], release.commits_between(since, ref), a.to)
+        bad = unclean(sorted(ours), ours, [notes]) + [
+            f"the public history, {where}: {', '.join(w)}"
+            for where, text in clean_text.history_texts([FETCHED], ROOT)
+            if (w := clean_text.hits(text))
+        ]
         if bad:
             raise ExportError("words that never belong in the public repository: " + "; ".join(bad))
         sizes = {path: int(git("cat-file", "-s", ours[path]).strip()) for path in write}

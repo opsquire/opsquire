@@ -1,12 +1,17 @@
 """Words that never belong in this repository: names of companies, people and machines, and the jargon of the field
-opsquire was first used in, so that it stays a generic tool. The list itself is not in the repository: it is read from
-OPSQUIRE_BANNED_WORDS (one word per line or comma; CI sets it from a secret) or else from .private/banned-words.txt
-in the checkout, which git ignores. Where neither is there, nothing is checked.
+opsquire was first used in, so that it stays a generic tool. The list is secret and never leaves the maintainer's
+machine: not in the repository, not in a CI secret. It is read from .private/banned-words.txt in the checkout, which git
+ignores (one word or phrase per line or comma), or from OPSQUIRE_BANNED_WORDS; where neither is there, nothing is
+checked, so every check runs locally.
 
-Three places use it: the test suite checks every file in the repository, signed_commit.py refuses a commit whose
-message or files hold one, and the text guard workflow checks issues, comments, pull requests and commit messages:
+A listed word matches with digits after it (`node` matches `node2`), never inside a longer word. The test suite checks
+every file in the repository, signed_commit.py refuses a commit whose message or files hold one, export.py refuses a
+release that would publish one (or that goes to a repository whose history holds one), and this script checks
+everything already on a GitHub repository: its whole git history (every version of every file, every path, commit and
+tag message) and its issues and pull requests with their comments, review comments and releases. Commit authors are
+not checked: GitHub sets them from the account that commits.
 
-    python3 scripts/clean_text.py EVENT_JSON [BASE..HEAD]"""
+    python3 scripts/clean_text.py OWNER/NAME"""
 
 from __future__ import annotations
 
@@ -20,7 +25,9 @@ from pathlib import Path
 from typing import Any
 
 LIST_ENV = "OPSQUIRE_BANNED_WORDS"
-LIST_FILE = Path(__file__).resolve().parent.parent / ".private" / "banned-words.txt"
+ROOT = Path(__file__).resolve().parent.parent
+LIST_FILE = ROOT / ".private" / "banned-words.txt"
+FETCHED = "refs/clean-text"
 
 
 @functools.cache
@@ -34,41 +41,73 @@ def hits(text: str) -> list[str]:
     """The listed words in the text, each once."""
     if not words():
         return []
-    pattern = re.compile(r"(?<![a-z0-9])(" + "|".join(map(re.escape, words())) + r")(?![a-z0-9])")
+    pattern = re.compile(r"(?<![a-z0-9])(" + "|".join(map(re.escape, words())) + r")(?![a-z])")
     return sorted(set(pattern.findall(text.lower())))
 
 
-def event_texts(event: dict[str, Any]) -> list[tuple[str, str]]:
-    """(where, text) for the words a GitHub event carries: an issue's or pull request's title and body, a comment, and
-    the messages of pushed commits."""
-    out = []
-    for kind in ("issue", "pull_request"):
-        item = event.get(kind) or {}
-        if item:
-            out += [(f"{kind} #{item.get('number')} {part}", str(item.get(part) or "")) for part in ("title", "body")]
-    comment = event.get("comment") or {}
-    if comment:
-        out.append((f"comment {comment.get('html_url')}", str(comment.get("body") or "")))
-    out += [(f"commit {str(c.get('id'))[:7]}", str(c.get("message") or "")) for c in event.get("commits") or []]
+def git(cwd: Path, *args: str, stdin: str | None = None) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args], input=stdin, capture_output=True, text=True, errors="replace", check=True
+    ).stdout
+
+
+def history_texts(refs: list[str], cwd: Path = ROOT) -> list[tuple[str, str]]:
+    """(where, text) for everything in the history of `refs`: every commit message, every path and every version of
+    every file."""
+    log = git(cwd, "log", "--format=%h%x00%B%x01", *refs)
+    commits = (e.strip("\n").split("\0", 1) for e in log.split("\x01") if e.strip())
+    out = [(f"commit {sha}", msg) for sha, msg in commits]
+    paths = dict(line.split(" ", 1) for line in git(cwd, "rev-list", "--objects", *refs).splitlines() if " " in line)
+    out += [(f"path {path}", path) for path in paths.values()]
+    kinds = git(cwd, "cat-file", "--batch-check=%(objectname) %(objecttype)", stdin="\n".join(paths) + "\n")
+    for sha in (k.split()[0] for k in kinds.splitlines() if k.endswith(" blob")):
+        out.append((f"file {paths[sha]} ({sha[:10]})", git(cwd, "cat-file", "blob", sha)))
     return out
 
 
-def commit_texts(commits: str) -> list[tuple[str, str]]:
-    """(where, text) for the message of every commit in a git range such as BASE..HEAD."""
-    log = subprocess.run(["git", "log", "--format=%h%x00%B%x01", commits], capture_output=True, text=True, check=True)
-    entries = [e.strip("\n").split("\0", 1) for e in log.stdout.split("\x01") if e.strip()]
-    return [(f"commit {sha}", message) for sha, message in entries]
+def public_history(repo: str, cwd: Path = ROOT) -> list[tuple[str, str]]:
+    """history_texts of every branch and tag of a GitHub repository, and its tag messages."""
+    url = f"https://github.com/{repo}.git"
+    git(cwd, "fetch", "-q", "--no-tags", url, f"+refs/heads/*:{FETCHED}/heads/*", f"+refs/tags/*:{FETCHED}/tags/*")
+    try:
+        refs = git(cwd, "for-each-ref", "--format=%(refname)%00%(objecttype)%00%(contents)%01", FETCHED)
+        entries = [e.strip("\n").split("\0", 2) for e in refs.split("\x01") if e.strip()]
+        tags = [(f"tag {name}", text) for name, kind, text in entries if kind == "tag"]
+        return tags + (history_texts([name for name, _, _ in entries], cwd) if entries else [])
+    finally:
+        for name in git(cwd, "for-each-ref", "--format=%(refname)", FETCHED).split():
+            git(cwd, "update-ref", "-d", name)
+
+
+def gh_items(path: str) -> list[dict[str, Any]]:
+    """Every item of a paginated GitHub list, through `gh api`."""
+    out = subprocess.run(["gh", "api", "--paginate", path, "--jq", ".[]"], capture_output=True, text=True, check=True)
+    return [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
+
+
+def repo_texts(repo: str) -> list[tuple[str, str]]:
+    """(where, text) for the words on a GitHub repository that are not in its files: issues, pull requests,
+    comments, review comments and releases."""
+    out = []
+    for item in gh_items(f"repos/{repo}/issues?state=all&per_page=100"):
+        kind = "pull_request" if "pull_request" in item else "issue"
+        out += [(f"{kind} #{item.get('number')} {part}", str(item.get(part) or "")) for part in ("title", "body")]
+    for path in ("issues/comments", "pulls/comments"):
+        out += [(f"comment {c.get('html_url')}", str(c.get("body") or "")) for c in gh_items(f"repos/{repo}/{path}")]
+    for rel in gh_items(f"repos/{repo}/releases?per_page=100"):
+        out.append((f"release {rel.get('tag_name')}", f"{rel.get('name') or ''}\n{rel.get('body') or ''}"))
+    return out
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) != 1:
+        print("usage: clean_text.py OWNER/NAME", file=sys.stderr)
+        return 2
     if not words():
-        print(f"no word list ({LIST_ENV} or {LIST_FILE.name}): nothing checked")
-        return 0
-    texts = event_texts(json.loads(Path(argv[0]).read_text()))
-    if len(argv) > 1 and argv[1]:
-        texts += commit_texts(argv[1])
-    found = [(where, hits(text)) for where, text in texts]
-    bad = [f"{where}: {', '.join(listed)}" for where, listed in found if listed]
+        print(f"no word list ({LIST_FILE} or {LIST_ENV}): nothing checked", file=sys.stderr)
+        return 2
+    texts = public_history(argv[0]) + repo_texts(argv[0])
+    bad = [f"{where}: {', '.join(listed)}" for where, text in texts if (listed := hits(text))]
     for line in bad:
         print(f"does not belong in this repository: {line}")
     return 1 if bad else 0

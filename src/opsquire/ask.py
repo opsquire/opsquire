@@ -228,6 +228,20 @@ def agents_config() -> dict[str, Any]:
     return cfg
 
 
+def session_author() -> str:
+    """The author of an agent session whose shell does not set OPSQUIRE_AUTHOR (a chat's shell keeps no variables
+    between commands): the agent and the session id from the variable its retinue entry names (`session_env`)."""
+    try:
+        agents = agents_config().get("agents", {})
+    except OpsquireError:
+        return ""
+    for name, agent in agents.items():
+        session = os.environ.get(str(agent.get("session_env") or "")) if isinstance(agent, dict) else None
+        if session:
+            return f"{name} {session}"
+    return ""
+
+
 def pick_agent(name: str | None) -> tuple[str, dict[str, Any]]:
     cfg = agents_config()
     name = name or str(cfg.get("default", ""))

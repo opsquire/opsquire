@@ -34,14 +34,14 @@ from . import (
     tend,
 )
 from .ageing import EXPIRE_DAYS, expire_unrun, reminder, told
-from .ask import TIERS, Budget, ask, configured_budget
+from .ask import TIERS, Budget, ask, configured_budget, session_author
 from .bootstrap import init
 from .close import auto_close, close_task, reopen_task, supersede_task
 from .docs import write_docs
 from .homegit import commit_quietly
 from .integrate import integrate
 from .judge import DUE_JOBS, DUE_MAX, due, judge, judge_all
-from .lint import lint_changed_scripts, lint_task, save_lint
+from .lint import cached_lint_ok, lint_changed_scripts, lint_task, save_lint
 from .milestones import KINDS, milestones, render, since_arg
 from .model import (
     GENERAL_ID_RE,
@@ -1066,11 +1066,19 @@ def cmd_wait(a: argparse.Namespace) -> int:
         print(f"opsquire: {msg}", file=sys.stderr, flush=True)
 
     def decided() -> str | None:
-        d = decision(load_task(task.folder).raw) if task.folder.is_dir() else None
-        return decision_text(task.id, d) if d else None
+        """Why no run can come: the task was abandoned or superseded, or its lint fails on the files as they are
+        (then it cannot be handed over, and any run of it is blocked)."""
+        current = load_task(task.folder) if task.folder.is_dir() else None
+        d = decision(current.raw) if current else None
+        if d:
+            return decision_text(task.id, d)
+        if current is not None and cached_lint_ok(current) is False:
+            return f"{task.id} fails lint as it is; fix it (`opsquire lint {task.id}`), hand it over, then wait"
+        return None
 
     deadline = time.monotonic() + a.timeout
-    rec = wait_for_run(task.id, a.since, a.timeout, progress, decided=decided)
+    since = a.since or reads.wait_since(task, handover.author())
+    rec = wait_for_run(task.id, since, a.timeout, progress, decided=decided, oldest=not a.since)
     if rec is None:
         print(f"opsquire: no finished run of {task.id} within {a.timeout:g}s", file=sys.stderr)
         return 124
@@ -1163,6 +1171,10 @@ def cmd_repo(a: argparse.Namespace) -> int:
             [["NAME", "GITHUB", "BASE", "PATH", "LOCAL CHECKOUT"]]
             + [[r.name, r.github, r.base, str(r.path), local[r.name]] for r in found.values()],
         )
+        return 0
+    if a.action == "clone":
+        done = repos.clone([a.target] if a.target else [])
+        emit(done, a.json, [["REPO", "ACTION", "CLONE"]] + [[d["repo"], d["action"], d["clone"]] for d in done])
         return 0
     if a.action == "checkout":
         if not a.target:
@@ -1779,12 +1791,16 @@ def parser() -> argparse.ArgumentParser:
 
     wt = sub.add_parser("wait", help="wait for the next finished run of a task, then print it (for agents)")
     wt.add_argument("task")
-    wt.add_argument("--since", help="UTC ISO time; default: newer than the latest run that exists now")
+    wt.add_argument(
+        "--since",
+        help="UTC ISO time; default: the task's last handover or the last run of it you read, whichever is later, "
+        "else newer than the latest run that exists now",
+    )
     wt.add_argument(
         "--timeout",
         type=float,
         default=540,
-        help="seconds (default 540); exit 124 on timeout, 4 when the task was abandoned or superseded instead",
+        help="seconds (default 540); exit 124 on timeout, 4 when no run can come (abandoned, superseded, lint fails)",
     )
     wt.add_argument("--json", action="store_true")
     wt.set_defaults(fn=cmd_wait)
@@ -1830,8 +1846,8 @@ def parser() -> argparse.ArgumentParser:
         "repo",
         help="change a code/config repo as a GitHub PR: list, checkout <repo>, overlap <copy>, pr <copy>, prune",
     )
-    rp.add_argument("action", choices=["list", "checkout", "overlap", "pr", "prune"])
-    rp.add_argument("target", nargs="?", help="repo name (checkout) or copy path (overlap, pr)")
+    rp.add_argument("action", choices=["list", "clone", "checkout", "overlap", "pr", "prune"])
+    rp.add_argument("target", nargs="?", help="repo name (clone, checkout) or copy path (overlap, pr)")
     rp.add_argument("--title", help="PR title (first line) and commit message")
     rp.add_argument("--body-file", help="PR description, markdown")
     rp.add_argument("--branch", help="branch name (default: <branch_prefix><title words>)")
@@ -1915,6 +1931,8 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(sig, to_interrupt)
     if shared_home():
         os.umask(os.umask(0) & ~0o070)
+    if not os.environ.get("OPSQUIRE_AUTHOR") and (who := session_author()):
+        os.environ["OPSQUIRE_AUTHOR"] = who
     try:
         code: int = a.fn(a)
         if a.cmd in ("new", "lint", "run"):

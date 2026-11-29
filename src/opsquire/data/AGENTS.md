@@ -46,6 +46,7 @@ var/locks/locks.json                          held locks
 var/ledger/                                   the tamper-evident ledger of runs and decisions (see The ledger)
 var/asks/<ask-id>.json                        every `opsquire ask`, with its agent session
 repos.json                                    optional: repos agents may change through PRs
+.repos/.clones/<repo>.git/                    opsquire's own clone of each registered repo; copies are its worktrees
 .repos/<ask-id>/<repo>/                       an ask's copies of those repos (not versioned)
 .repos/chat/<repo>-<id>/                      a copy made outside an ask, one per checkout, pruned when idle (not versioned)
 .worktrees/<ask-id>/<n>/                      a parallel piece's git worktree (not versioned)
@@ -99,9 +100,11 @@ opsquire restore <task...>           bring offboarded tasks back, with the gener
 opsquire runs [<task>] [--status failed] [--area x] [--since 2h|HH:MM|date]
 opsquire last                        most recent run
 opsquire log <run|task> [--events]   output.log (or events.jsonl) of a run, latest run for a task
-opsquire wait <task> [--timeout s]   block until the operator's next run of <task> finishes, then print it (after
-                                     an ok apply, the verify check that follows it); exit 4 when the task was
-                                     abandoned or superseded instead
+opsquire wait <task> [--timeout s]   block until the oldest run of <task> you have not read since its handover
+                                     finishes (one the console started before you waited counts), else the next
+                                     one, then print it (after an ok apply, the verify check that follows it); exit
+                                     4 when no run can come instead: the task was abandoned or superseded, or its
+                                     lint fails on its current files (so it was not handed over)
 opsquire doctor [--json]             is opsquire working here: the console (up, current code, last state build),
                                      the stop hook, the libraries scripts import, how lint isolates tests, a shared
                                      home's group, the contract, your author, your unread results; exit 1 if not.
@@ -154,7 +157,8 @@ moved to the clock); the run's times are already corrected, and it is a warning 
    The second time a task is needed, move its logic into `general/` with arguments.
 2. Scaffold: `opsquire new <area> <name> --purpose "..." [--changes-prod --rollback "..."]
    [--target a --target b] [--cred ENV=dotted.key] [--uses <general-id>] [--lang py|sh] [--json]`
-   (`--general` for reusable scripts). Set `OPSQUIRE_AUTHOR` (e.g. `claude-code <session id>`). Without `--json` it
+   (`--general` for reusable scripts). Set `OPSQUIRE_AUTHOR` (e.g. `claude-code <session id>`) unless your agent's retinue entry names
+   its session variable (`session_env`), which opsquire then uses. Without `--json` it
    prints only the folder. It exits 2 and creates nothing on a bad name, so check its exit code in a script. A host
    named `db_2` has area `db-2` and `--target db_2`: locks match targets exactly (parts aside, see Locks). `new` and
    `handover` report on stderr what else waits for the same targets.
@@ -213,7 +217,7 @@ moved to the clock); the run's times are already corrected, and it is a warning 
    `opsquire wait <task-id> --json` yourself, read the record and its output (`opsquire log <task-id>`) and
    continue from them: report what it found, fix and hand over again, or close. Never end your turn on a handed-over
    run without its record, and never ask the operator to paste output. When `wait` times out, wait again.
-   opsquire holds you to it, by your `OPSQUIRE_AUTHOR` (set it in every shell): a record counts as read once
+   opsquire holds you to it, by your `OPSQUIRE_AUTHOR` (set it in every shell, or let `session_env` set it): a record counts as read once
    `wait`, `log`, `runs <task>`, `show` or `last` printed it to you (kept in `.reads/`, outside `var/`; when one
    cannot be recorded opsquire says so on stderr). `handover` is refused until you read the task's latest run, and
    `handover` and `new` are refused while a run you handed over has finished unread (`opsquire unread` lists them).
@@ -312,6 +316,7 @@ progress bar. The operator can also link inbox items into a schedule from the co
 | `superseded_by`, `superseded`, `abandoned_reason`, `reopened` | written by `supersede`, `close` and `reopen`: who decided, when and why |
 | `thread` | optional: the thread (story) this task belongs to, kebab-case; inferred when absent |
 | `stages` | optional, changing tasks that run in stages: the first argument of each stage, in order (`["build", "deploy"]`; a run with no arguments is the first stage). The inbox offers each stage's dry run and apply with that argument, and the verify check and the automatic close wait for the last stage |
+| `holds` | optional, general scripts: the copied code this library replaces, as `opsquire tend` names each place (`<folder>/<file>:<line>`), so tend counts those copies as held |
 | `verify` | changing tasks: the read-only check script (`verify.py` or `verify.sh`) that says whether the intended state is live |
 | `judged` | written by `opsquire judge` when it keeps a task open or asks for the check: decision, note, by, when |
 | `steps` | plans only: `[{"task": id, "args": [...], "verify": bool, "on_failure": id}]`; a plan has `entry: ""` and no credentials, uses or interpreter |
@@ -427,11 +432,13 @@ terminal, the ask stops with status `waiting` and prints how to answer with `--r
 
 Repos agents may change are registered in the home's `repos.json`:
 `{"branch_prefix": "name/", "repos": {"<name>": {"path": "~/repo", "github": "owner/repo", "base": "main",
-"auto_deploy": ["<branch>"]}}}`; `auto_deploy` (optional) lists branches whose merge deploys.
-Never edit the operator's own checkout of a repo.
+"auto_deploy": ["<branch>"]}}}`; `auto_deploy` (optional) lists branches whose merge deploys; `remote` (optional,
+default `https://github.com/<github>.git`) is what opsquire's clone fetches from.
+Never edit the operator's own checkout of a repo; opsquire only reads it (`repo list`).
 
 ```
 opsquire repo list                                          registered repos
+opsquire repo clone [<repo>]                                make opsquire's clone of each repo, or fetch it
 opsquire repo checkout <repo>                               a copy of origin/<base> under .repos/; prints its path
 opsquire repo checkout <repo> --base <branch>               a copy of another branch (e.g. a colleague's PR)
 opsquire repo overlap <copy>                                open PRs of others that change the same files
@@ -439,9 +446,12 @@ opsquire repo pr <copy> --title "..." --body-file <file>    GitHub-signed commit
 opsquire repo prune [--days N] [--dry]                      remove chat copies idle past the retention (see below)
 ```
 
-- The copy is a plain export of the base branch (`git archive`; nothing is written to the operator's repo). Edit it,
-  run the repo's own checks there (its CLAUDE.md/AGENTS.md; use the operator checkout's venv with PYTHONPATH at the
-  copy), and write the PR description outside the copy.
+- The copy is a detached git worktree of opsquire's own clone of the repo (`.repos/.clones/<repo>.git`), at
+  origin/<base> as fetched just before; nothing is written to the operator's checkout. Its git history is there for
+  `log`, `blame` and `diff`; never commit in it (`repo pr` pushes). The clone is made on the first checkout; where a
+  sandbox refuses to create a repository, the operator runs `opsquire repo clone <repo>` once. Edit the copy, run the
+  repo's own checks there (its CLAUDE.md/AGENTS.md; use the operator checkout's venv with PYTHONPATH at the copy),
+  and write the PR description outside the copy.
 - `repo pr` compares the copy with its base commit, pushes the differences as one commit through GitHub's
   createCommitOnBranch (signed by GitHub) on `<branch_prefix><title words>` (or `--branch`), and opens the PR.
   Running it again with the same title after more edits adds a commit with only what changed since and keeps the
@@ -453,7 +463,7 @@ opsquire repo prune [--days N] [--dry]                      remove chat copies i
   (or this copy's last push); if it moved, check out again. Only push onto someone else's branch when the operator
   asked for it. Never onto the repo's own base.
 - Read code from a copy, not the operator's checkout, which may be old: `repo list` shows where each stands against
-  origin, and `repo checkout` warns when it could not fetch and its copy is behind.
+  origin, and `repo checkout` warns when it could not fetch the clone and its copy is behind.
 - `opsquire repo overlap <copy>` lists open PRs that change the files your copy changes; read them before building on
   the same code. `repo pr` warns about the same PRs and never blocks on them.
 - Inside an ask, `repo checkout` reuses the ask's one copy per repo. Outside an ask (a chat session) every
@@ -546,7 +556,8 @@ Agents are configured in `retinue.json`, not code. An entry has `enabled`, `argv
 `allowed_tools` list), optional `resume_argv` (placeholder `{session}`), optional `budget_argv` (placeholder
 `{budget}`, used by `--strict-budget`), optional `model_argv` (placeholder `{model}`) with `models` (`quick`,
 `default`, `deep`, each `{"id", "label"}`) and `piece_tier` (the tier split pieces run on), optional `billing.key_env`
-(the API key's variable: set means API-key billing, unset a plan), optional `tools` (the approval server's
+(the API key's variable: set means API-key billing, unset a plan), optional `session_env` (the variable that holds
+the agent's session id in its shells: with `OPSQUIRE_AUTHOR` unset, the author is `<agent> <session id>`), optional `tools` (the approval server's
 arguments), and `output`: `claude-stream-json` (live tool
 progress, session id, cost, tokens) or `text` (whole stdout is the answer). New output formats are one parser
 function in `opsquire/ask.py`. Optional `limit_re` recognises the agent's own words for a reached usage limit in a
@@ -607,9 +618,10 @@ runs, so it never applies half of itself.
 ## Library upkeep
 
 `opsquire tend` reports how each general script is used and what to tidy: functions copied into three or more
-folders (put them in a library general script, one whose main.py holds functions with tests, and call it with
-`sq.use`), general scripts or open tasks that load shared code with importlib or sys.path instead of `sq.use`,
-general scripts without tests, and scripts no open task used for 30 days (offboard those by hand). Before writing a
+folders (put them in a library general script, one whose main.py holds functions with tests, call it with `sq.use`,
+and list the places tend named in its meta `holds`), general scripts or open tasks that load shared code with
+importlib or sys.path instead of `sq.use`, general scripts without tests, and scripts no open task used for 30 days
+(offboard those by hand). Before writing a
 helper, check `opsquire tend` and `find` for one that exists. When the operator starts `opsquire tend --fix`, you get
 its findings as an ask: change how code is shared, never what it does; leave settled tasks as they are; every task
 whose scripts you change needs a fresh dry run before its next apply, so hand those runs over.

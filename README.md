@@ -94,7 +94,7 @@ opsquire inbox                     what waits on you: each task's next run with 
 opsquire last                      what just happened
 opsquire runs --status failed      what went wrong, across everything
 opsquire log <task>                full output of the latest run
-opsquire wait <task>               (for agents) block until your next run of a task finishes
+opsquire wait <task>               (for agents) block until the next run of a task you have not read finishes
 opsquire handover <task> [--apply] --why "..." [--changed "..."]   (for agents) the task is ready: only now does it
                                    reach the inbox (and auto-run); an edit after it takes it out again
 opsquire locks                     the locks held now: target, mode, run, task, user, since, still alive
@@ -136,6 +136,7 @@ opsquire ask --model quick ...      a tier the agent's retinue entry defines (qu
                                    at API list prices; its retinue entry says whether that is a plan or an API key
 opsquire ask --resume <id> --fresh "..."   continue a chat in a new agent session briefed from its records; the
                                    console does this for follow-ups once a chat turn cost $5 (Settings changes it)
+opsquire repo clone [<repo>]       make (or fetch) opsquire's own clone of each registered repo
 opsquire repo checkout|pr ...      (for agents) change a registered repo through a GitHub-signed PR
 ```
 
@@ -198,7 +199,7 @@ python -m pytest -q tests/test_plans.py  # one area: tests/test_<area>.py, helpe
 ruff check . && ruff format --check .
 mypy src tests scripts
 vulture                                  # dead code; hooks it cannot see called are named in pyproject.toml
-python scripts/clean_text.py EVENT_JSON  # words that never belong here: a private list, never in the repository
+python scripts/clean_text.py OWNER/NAME  # issues, pull requests, comments, releases: none holds a word of the private list
 (cd src/opsquire/data/helpers && mypy --config-file ../mypy.ini opsquire_helpers.py)
 (cd src/opsquire/data/templates && MYPYPATH=../helpers mypy --config-file ../mypy.ini main.py verify.py read.py)
 shellcheck -x -P src/opsquire/data/helpers src/opsquire/data/helpers/opsquire.sh src/opsquire/data/templates/*.sh
@@ -243,12 +244,28 @@ gh workflow run release.yml --repo opsquire/opsquire
 ```
 
 [`scripts/export.py`](scripts/export.py) refuses unless the maintainer's private word list is present and finds
-nothing in the files or the release notes, and when this repository's `main` holds changes no export made (an
-accepted pull request is brought into the private repository first). The [release workflow](.github/workflows/release.yml)
-runs the full checks, macOS included, tags the version the export brought, builds the sdist and wheel from the tag,
-and publishes a GitHub release with the export's notes and the wheel attached. `opsquire --version` shows the
+nothing in the files or the release notes, and while a pull request merged here is not yet in the private
+repository. The [release workflow](.github/workflows/release.yml) runs the full checks, macOS included, tags the
+version the export brought, builds the sdist and wheel from the tag, and publishes a GitHub release with the
+export's notes and the wheel attached. `opsquire --version` shows the
 installed version. Nothing is published outside GitHub. Every push and pull request here runs the
 [checks](.github/workflows/checks.yml).
+
+Pull requests merge here by squash, after the checks, the CLA check and one approving review. Before the next
+export the maintainer brings them into the private repository:
+
+```
+python3 scripts/import_public.py --dry    # the merged pull requests not brought in yet
+python3 scripts/import_public.py          # each as a GitHub-signed commit there, its author as co-author
+```
+
+[`scripts/import_public.py`](scripts/import_public.py) applies each merged change onto the private `main` with
+the same message and a last line naming the public commit, which is how the export knows it came in. It refuses a
+change that does not apply cleanly; that one is applied by hand and committed with the same last line.
+
+## Contributing
+
+Issues and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) says how, the CLA included.
 
 ## Security
 

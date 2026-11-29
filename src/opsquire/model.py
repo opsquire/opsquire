@@ -541,6 +541,7 @@ class Meta:
     thread: str | None = None
     verify: str | None = None
     stages: list[str] | None = None
+    holds: list[str] | None = None
 
     def command(self, entry: Path) -> list[str]:
         if self.interpreter and entry.suffix == ".py":
@@ -628,6 +629,7 @@ def validate_meta(raw: Any, folder: Path) -> tuple[Meta | None, list[str]]:
         thread=raw.get("thread"),
         verify=raw.get("verify"),
         stages=raw.get("stages"),
+        holds=raw.get("holds"),
     )
     if meta.stages is not None:
         names = meta.stages
@@ -642,6 +644,10 @@ def validate_meta(raw: Any, folder: Path) -> tuple[Meta | None, list[str]]:
             errors.append("verify names the check script of a changing task")
         elif not check.is_file() or check.suffix not in INTERPRETERS:
             errors.append(f"verify {meta.verify!r} not found or not .py/.sh")
+    if meta.holds is not None and not (
+        meta.kind == "general" and isinstance(meta.holds, list) and all(isinstance(h, str) and h for h in meta.holds)
+    ):
+        errors.append("holds lists the copies a general script replaces, as `opsquire tend` names them")
     if meta.thread is not None and not (isinstance(meta.thread, str) and THREAD_RE.match(meta.thread)):
         errors.append("thread must be a lowercase kebab-case name of at most 40 characters")
     if meta.outcome is not None:

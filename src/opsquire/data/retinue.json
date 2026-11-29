@@ -3,6 +3,7 @@
   "agents": {
     "claude": {
       "enabled": true,
+      "session_env": "CLAUDE_CODE_SESSION_ID",
       "about": "Claude Code headless. Runs under the same sandbox and managed policy as interactive Claude Code, with the credentials file denied to it whatever its config dir says; no API key.",
       "argv": [
         "claude", "-p", "{prompt}",
