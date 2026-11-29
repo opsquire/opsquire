@@ -93,6 +93,17 @@ def unread_results(author: str) -> list[dict[str, Any]]:
     ]
 
 
+def wait_since(task: Task, author: str) -> str | None:
+    """Where this author's `wait` starts: the task's last handover, or the last run after it the author read, so a run
+    the console started before the wait is not missed. None (newer than the latest run) without either."""
+    h = task.raw.get("handover")
+    at = h.get("at") if isinstance(h, dict) else None
+    if not isinstance(at, str) or not author_key(author):
+        return None
+    seen = read_ids(author)
+    return max([at, *(str(r["started"]) for r in runs_for(task.id) if str(r.get("run_id")) in seen)])
+
+
 def unread_latest(task_id: str, author: str) -> dict[str, Any] | None:
     """The task's latest finished run when this author has not read it."""
     if not author_key(author):

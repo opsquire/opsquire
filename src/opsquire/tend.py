@@ -51,6 +51,7 @@ class Copy:
     generals: list[str] = field(default_factory=list)
     open: list[str] = field(default_factory=list)
     fixable: bool = True
+    places: list[str] = field(default_factory=list)
 
 
 def cache_path() -> Path:
@@ -71,10 +72,11 @@ def scripts(task: Task) -> list[Path]:
     ]
 
 
-def bodies(path: Path, old: dict[str, Any], used: dict[str, Any]) -> list[tuple[str, str, int]]:
-    """(name, fingerprint, lines) of every function of at least COPY_MIN_LINES lines; the fingerprint ignores a
-    docstring, comments and layout, nothing else. Loading shared code by hand is reported apart, so it is left out.
-    Cached by the file's content (`old` as read, `used` what this report needs), as parsing a home takes seconds."""
+def bodies(path: Path, old: dict[str, Any], used: dict[str, Any]) -> list[tuple[str, str, int, int]]:
+    """(name, fingerprint, lines, first line) of every function of at least COPY_MIN_LINES lines; the fingerprint
+    ignores a docstring, comments and layout, nothing else. Loading shared code by hand is reported apart, so it is
+    left out. Cached by the file's content (`old` as read, `used` what this report needs), as parsing a home takes
+    seconds."""
     try:
         text = path.read_text(errors="replace")
     except OSError:
@@ -82,11 +84,12 @@ def bodies(path: Path, old: dict[str, Any], used: dict[str, Any]) -> list[tuple[
     digest = hashlib.sha256(text.encode()).hexdigest()
     if digest not in used:
         hit = old.get(digest)
-        used[digest] = hit if isinstance(hit, list) else [list(b) for b in parse_bodies(text)]
-    return [(str(n), str(k), int(n_lines)) for n, k, n_lines in used[digest]]
+        fresh = isinstance(hit, list) and all(len(b) == 4 for b in hit)
+        used[digest] = hit if fresh else [list(b) for b in parse_bodies(text)]
+    return [(str(n), str(k), int(n_lines), int(at)) for n, k, n_lines, at in used[digest]]
 
 
-def parse_bodies(text: str) -> list[tuple[str, str, int]]:
+def parse_bodies(text: str) -> list[tuple[str, str, int, int]]:
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -102,7 +105,7 @@ def parse_bodies(text: str) -> list[tuple[str, str, int]]:
         if lines < COPY_MIN_LINES or not body or HAND_IMPORT.search(ast.get_source_segment(text, node) or ""):
             continue
         dump = ast.dump(ast.Module(body=body, type_ignores=[]), annotate_fields=False)
-        out.append((node.name, hashlib.sha256(dump.encode()).hexdigest(), lines))
+        out.append((node.name, hashlib.sha256(dump.encode()).hexdigest(), lines, node.lineno))
     return out
 
 
@@ -110,16 +113,23 @@ def copies(tasks: list[tuple[Task, str]], old: dict[str, Any], used: dict[str, A
     """Function bodies copied into COPY_MIN_FOLDERS or more folders, the most copied lines first. Settled tasks count
     too: what agents copied there, they copy again next time, so it belongs in a library. A library's own copy drifts
     (typing, tidying), so a general script defining a function of the same name counts as its home too (named when it
-    is the only one). It is left for an agent only while no general script holds it, two hold it statement for
+    is the only one), and so does one whose meta `holds` lists a place of the copy, as one helper can replace copies
+    that differ. It is left for an agent only while no general script holds it, two hold it statement for
     statement, or an open folder outside them keeps a copy: settled tasks stay as they are."""
-    found: dict[str, list[tuple[str, str, int, Task, bool]]] = defaultdict(list)
+    found: dict[str, list[tuple[str, str, int, Task, bool, str]]] = defaultdict(list)
     for task, status in tasks:
         for path in scripts(task):
-            for name, key, lines in bodies(path, old, used):
-                found[key].append((name, task.id, lines, task, is_open(task, status)))
+            for name, key, lines, at in bodies(path, old, used):
+                place = f"{task.id}/{path.relative_to(task.folder)}:{at}"
+                found[key].append((name, task.id, lines, task, is_open(task, status), place))
     homes: dict[str, set[str]] = defaultdict(set)
+    held: dict[str, set[str]] = defaultdict(set)
+    for task, _ in tasks:
+        if task.kind == "general" and task.meta:
+            for place in task.meta.holds or []:
+                held[place].add(task.id)
     for hits in found.values():
-        for name, tid, _, task, _ in hits:
+        for name, tid, _, task, _, _ in hits:
             if task.kind == "general" and name != "main":
                 homes[name].add(tid)
     out = []
@@ -129,11 +139,12 @@ def copies(tasks: list[tuple[Task, str]], old: dict[str, Any], used: dict[str, A
             continue
         names = sorted({h[0] for h in hits})
         same = sorted({h[1] for h in hits if h[3].kind == "general"})
-        named = sorted({g for n in names for g in homes[n]})
+        named = sorted({g for n in names for g in homes[n]} | {g for h in hits for g in held[h[5]]})
         generals = same or (named if len(named) == 1 else [])
         open_ = sorted({h[1] for h in hits if h[4]})
         fixable = len(same) > 1 or not (same or named) or any(f not in same + named for f in open_)
-        out.append(Copy(names, max(h[2] for h in hits), folders, generals, open_, fixable))
+        places = sorted(h[5] for h in hits)
+        out.append(Copy(names, max(h[2] for h in hits), folders, generals, open_, fixable, places))
     return sorted(out, key=lambda c: (-len(c.folders) * c.lines, c.names))
 
 
@@ -256,7 +267,7 @@ def brief(rep: dict[str, Any]) -> str:
         " run, and a CHANGED line saying what moved.",
     ]
     for c in (c for c in rep["copies"] if c.get("fixable", True)):
-        where = ", ".join(c["folders"][:8]) + (f" and {len(c['folders']) - 8} more" if len(c["folders"]) > 8 else "")
+        where = ", ".join(c["places"][:8]) + (f" and {len(c['places']) - 8} more" if len(c["places"]) > 8 else "")
         if c["generals"]:
             what = (
                 f"{'/'.join(c['names'])} ({c['lines']} lines) is defined in {', '.join(c['generals'])} and copied"
@@ -265,7 +276,8 @@ def brief(rep: dict[str, Any]) -> str:
         else:
             what = (
                 f"{'/'.join(c['names'])} ({c['lines']} lines) is copied into {where}. Put it in a library general"
-                f" script (a general whose main.py holds functions, with tests), and make the open copies"
+                f" script (a general whose main.py holds functions, with tests) whose meta.json `holds` lists these"
+                f" places, and make the open copies"
                 f" ({', '.join(c['open']) or 'none'}) use it via sq.use."
             )
         parts.append("- " + what)

@@ -36,6 +36,52 @@ class LifecycleTest(OpsTestCase):
         r = self.cli("wait", "waited", "--timeout", "1")
         self.assertEqual(r.returncode, 124)
 
+    def test_wait_says_at_once_that_no_run_can_come_while_lint_fails(self) -> None:
+        folder = self.new("broken", "import os\n")
+        self.assertNotEqual(self.cli("lint", "broken").returncode, 0)
+        r = self.cli("handover", "broken", "--why", "try it")
+        self.assertNotEqual(r.returncode, 0)
+        started = time.monotonic()
+        r = self.cli("wait", "broken", "--timeout", "60")
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("no run is coming: ", r.stderr)
+        self.assertIn("fails lint as it is", r.stderr)
+        self.assertLess(time.monotonic() - started, 30, "it does not sit out the timeout")
+        (folder / "main.py").write_text("print('fixed')\n")
+        r = self.cli("wait", "broken", "--timeout", "1")
+        self.assertEqual(r.returncode, 124, "unlinted edits may still pass: keep waiting")
+        self.assertEqual(self.cli("lint", "broken").returncode, 0)
+        self.assertEqual(self.cli("wait", "broken", "--timeout", "1").returncode, 124)
+
+    def test_wait_follows_runs_that_started_between_the_handover_and_the_wait(self) -> None:
+        self.env["OPSQUIRE_AUTHOR"] = "agent a1b2c3d4"
+        self.new("raced", "print('done')\n")
+        self.assertEqual(self.cli("run", "raced").returncode, 0)
+        self.hand_over("raced", "--why", "check it")
+        self.env["OPSQUIRE_AUTHOR"] = "test"
+        self.assertEqual(self.cli("run", "raced").returncode, 0)
+        self.assertEqual(self.cli("run", "raced").returncode, 0)
+        first, second = json.loads(self.cli("runs", "raced", "--json").stdout)[-2:]
+        self.env["OPSQUIRE_AUTHOR"] = "agent a1b2c3d4"
+        got = [json.loads(self.cli("wait", "raced", "--timeout", "5", "--json").stdout)["run_id"] for _ in range(2)]
+        self.assertEqual(got, [first["run_id"], second["run_id"]], "each run since the handover, oldest first")
+        self.assertEqual(self.cli("wait", "raced", "--timeout", "1").returncode, 124, "then only a new run")
+
+    def test_the_author_comes_from_the_agent_session_when_unset(self) -> None:
+        self.agents_file(session_env="FAKE_AGENT_SESSION")
+        del self.env["OPSQUIRE_AUTHOR"]
+        self.env["FAKE_AGENT_SESSION"] = "e5f6a7b8-0000"
+        self.new("own", "print('done')\n")
+        self.assertEqual(self.cli("run", "own").returncode, 0)
+        self.assertIn("author: fake e5f6a7b8-0000", self.cli("doctor").stdout)
+        self.hand_over("own", "--why", "check it", "--", "again")
+        self.env["OPSQUIRE_AUTHOR"] = "test"
+        self.assertEqual(self.cli("run", "own", "--", "again").returncode, 0)
+        del self.env["OPSQUIRE_AUTHOR"]
+        self.assertIn("_own", self.cli("unread").stdout, "the handover is the session's")
+        self.last("own")
+        self.assertEqual(self.cli("unread").stdout.strip(), "(none)", "and so is the read")
+
     def test_wait_does_not_take_a_clock_jump_for_a_vanished_run(self) -> None:
         self.assertEqual(self.fake_running("pid:[1]", 6819), "interrupted", "the heartbeat looks two hours old")
         run_dir = Path(self.last("ghost")["paths"]["dir"])

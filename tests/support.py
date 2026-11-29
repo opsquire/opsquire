@@ -607,7 +607,8 @@ class Isolation(unittest.TestCase):
         return items
 
     def code_repo(self) -> Path:
-        """A registered repo whose origin/main has three files, and a fake gh that records what reaches GitHub."""
+        """A registered repo whose main has three files (it is also the remote opsquire clones from), and a fake gh
+        that records what reaches GitHub."""
         repo = self.tmp / "shop"
         repo.mkdir()
         gitconfig = self.tmp / "gitconfig"
@@ -618,12 +619,13 @@ class Isolation(unittest.TestCase):
         for name, text in files.items():
             (repo / name).parent.mkdir(parents=True, exist_ok=True)
             (repo / name).write_text(text)
-        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
+        for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
             subprocess.run(["git", "-C", str(repo), *cmd], env=self.env, check=True, capture_output=True)
         subprocess.run(
             ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", "HEAD"], env=self.env, check=True
         )
-        cfg = {"branch_prefix": "dev/", "repos": {"shop": {"path": str(repo), "github": "acme/shop", "base": "main"}}}
+        shop = {"path": str(repo), "github": "acme/shop", "base": "main", "remote": str(repo)}
+        cfg = {"branch_prefix": "dev/", "repos": {"shop": shop}}
         (self.home / "repos.json").write_text(json.dumps(cfg))
         bin_dir = self.tmp / "gh-bin"
         bin_dir.mkdir()

@@ -1,7 +1,9 @@
-"""Code and config changes as GitHub PRs, without touching the operator's own checkouts. `checkout` exports a repo's
-base branch (a best-effort `git fetch`, then `git archive`) into a copy under the home's `.repos/`; the agent edits
-and tests the copy; `pr` compares it with the base tree and turns the differences into one GitHub-signed commit
-(createCommitOnBranch) on a branch, then opens the PR or updates it. Nothing is ever merged or deployed."""
+"""Code and config changes as GitHub PRs, without touching the operator's own checkouts. Opsquire keeps one bare
+clone per registered repo under the home's `.repos/.clones/` (made on first use or by `opsquire repo clone`, fetched
+before each checkout); `checkout` adds a detached git worktree of the base branch from it as a copy under `.repos/`;
+the agent edits and tests the copy, with git history to read; `pr` compares it with the base tree and turns the
+differences into one GitHub-signed commit (createCommitOnBranch) on a branch, then opens the PR or updates it.
+Nothing is ever merged or deployed."""
 
 from __future__ import annotations
 
@@ -14,7 +16,6 @@ import secrets
 import shutil
 import stat
 import subprocess
-import tarfile
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -28,6 +29,10 @@ REPOS_FILE = "repos.json"
 COPIES = homegit.REPO_COPIES
 STATE = ".opsquire-pr.json"
 CHAT = "chat"
+CLONES = ".clones"
+# Hooks never run in opsquire's own clones, and Git LFS never downloads content into a copy.
+CLONE_GIT = ["-c", "core.hooksPath=/dev/null"]
+NO_LFS = {"GIT_LFS_SKIP_SMUDGE": "1"}
 
 
 @dataclass
@@ -38,12 +43,20 @@ class Repo:
     base: str
     branch_prefix: str
     auto_deploy: frozenset[str] = frozenset()
+    remote: str = ""
+
+    @property
+    def clone(self) -> Path:
+        """Opsquire's own bare clone of the repo (in the main home, shared by every ask and piece)."""
+        return main_home() / COPIES / CLONES / f"{self.name}.git"
 
 
 def registry() -> dict[str, Repo]:
     """Repos agents may change, from the home's repos.json: {"repos": {"app": {"path": "~/app", "github": "owner/app",
     "base": "main", "auto_deploy": ["release"]}, ...}, "branch_prefix": "opsquire/"} (branch_prefix optional, default
-    "opsquire/"). `auto_deploy` names branches whose merge deploys; a PR into one gets a warning."""
+    "opsquire/"). `path` is the operator's own checkout, only ever read (`repo list` says where it stands). `remote`
+    (optional, default `https://github.com/<github>.git`) is what opsquire's clone fetches from. `auto_deploy` names
+    branches whose merge deploys; a PR into one gets a warning."""
     path = home_dir() / REPOS_FILE
     if not path.is_file():
         return {}
@@ -52,7 +65,9 @@ def registry() -> dict[str, Repo]:
     repos = {}
     for name, cfg in (raw.get("repos") or {}).items():
         auto = frozenset(str(b) for b in cfg.get("auto_deploy") or [])
-        repos[name] = Repo(name, Path(cfg["path"]).expanduser(), cfg["github"], cfg.get("base", "main"), prefix, auto)
+        remote = str(cfg.get("remote") or f"https://github.com/{cfg['github']}.git")
+        path = Path(cfg["path"]).expanduser()
+        repos[name] = Repo(name, path, cfg["github"], cfg.get("base", "main"), prefix, auto, remote)
     return repos
 
 
@@ -64,14 +79,13 @@ def get_repo(name: str) -> Repo:
     return repos[name]
 
 
-def git(repo: Path, *args: str, binary: bool = False) -> Any:
+def git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
     exe = shutil.which("git")
     if not exe:
         raise OpsquireError("git is not installed")
-    r = subprocess.run([exe, "-C", str(repo), *args], capture_output=True, text=not binary)
+    r = subprocess.run([exe, "-C", str(repo), *args], capture_output=True, text=True, env=env)
     if r.returncode != 0:
-        err = r.stderr if isinstance(r.stderr, str) else r.stderr.decode(errors="replace")
-        raise OpsquireError(f"git {' '.join(args[:2])} in {repo}: {err.strip()[:300]}")
+        raise OpsquireError(f"git {' '.join(args[:2])} in {repo}: {r.stderr.strip()[:300]}")
     return r.stdout
 
 
@@ -85,14 +99,60 @@ def gh(*args: str, stdin: str | None = None) -> str:
     return r.stdout
 
 
-def fetch(repo: Repo, base: str) -> bool:
-    """Best effort: refresh origin/<base>. Fails quietly where .git is not writable (agent sandboxes); asks fetch
-    every registered repo from the operator's terminal before the agent starts."""
+def clone_git(repo: Repo, *args: str) -> str:
+    return git(repo.clone, *CLONE_GIT, *args, env=os.environ | NO_LFS)
+
+
+def ensure_clone(repo: Repo) -> Path:
+    """Opsquire's bare clone of the repo, made once from `repo.remote` (built aside and renamed into place, so an
+    interrupted clone never looks like a real one). Remote branches land under refs/remotes/origin/."""
+    if (repo.clone / "HEAD").is_file():
+        return repo.clone
     exe = shutil.which("git")
-    if not exe or not repo.path.is_dir():
+    if not exe:
+        raise OpsquireError("git is not installed")
+    staging = repo.clone.with_name(f".{repo.clone.name}.{os.getpid()}.tmp")
+    try:
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(
+            [exe, *CLONE_GIT, "clone", "-q", "--bare", repo.remote, str(staging)],
+            capture_output=True,
+            text=True,
+            env=os.environ | NO_LFS,
+        )
+        if r.returncode != 0:
+            raise OpsquireError(
+                f"could not clone {repo.remote}: {r.stderr.strip()[-300:]}; an agent's sandbox may refuse to create "
+                f"repositories, so run `opsquire repo clone {repo.name}` in your own terminal"
+            )
+        for key, value in (
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+            ("core.sharedRepository", "group" if shared_home() else "false"),
+        ):
+            git(staging, "config", key, value)
+        git(staging, *CLONE_GIT, "fetch", "-q", "origin")
+        try:
+            staging.rename(repo.clone)
+        except OSError:
+            if not (repo.clone / "HEAD").is_file():
+                raise
+            shutil.rmtree(staging, ignore_errors=True)  # another checkout made the clone first
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return repo.clone
+
+
+def fetch(repo: Repo, base: str) -> bool:
+    """Best effort: make the clone if needed and refresh its origin/<base>; False when that cannot be done here (no
+    network, or a sandbox that may not create the clone). Asks run it for every registered repo before the agent
+    starts."""
+    try:
+        ensure_clone(repo)
+        clone_git(repo, "fetch", "-q", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}")
+    except OpsquireError:
         return False
-    r = subprocess.run([exe, "-C", str(repo.path), "fetch", "-q", "origin", base], capture_output=True)
-    return r.returncode == 0
+    return True
 
 
 def copies_dir(owner: str) -> Path:
@@ -122,29 +182,41 @@ def checkout(name: str, base: str | None = None) -> Path:
     if (dest / STATE).is_file():
         return dest
     fetch(repo, base)
-    sha = git(repo.path, "rev-parse", f"origin/{base}").strip()
-    staging = dest.with_name(f".{name}.{os.getpid()}.tmp")
+    ensure_clone(repo)
+    sha = clone_git(repo, "rev-parse", f"origin/{base}").strip()
     try:
-        staging.mkdir(parents=True)
-        archive = staging / ".archive.tar"
-        archive.write_bytes(git(repo.path, "archive", "--format=tar", sha, binary=True))
-        with tarfile.open(archive) as tar:
-            tar.extractall(staging, filter=group_filter if shared_home() else "tar")
-        archive.unlink()
-        write_json(staging / STATE, {"repo": name, "base": base, "base_sha": sha, "extracted": time.time()})
-        staging.rename(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        clone_git(repo, "worktree", "add", "-q", "--detach", str(dest), sha)
+        exclude = repo.clone / "info" / "exclude"
+        exclude.parent.mkdir(exist_ok=True)
+        if STATE not in (exclude.read_text().split() if exclude.is_file() else []):
+            with exclude.open("a") as f:
+                f.write(f"/{STATE}\n")
+        if shared_home():
+            share_tree(dest)
+        write_json(dest / STATE, {"repo": name, "base": base, "base_sha": sha, "extracted": time.time()})
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(dest, ignore_errors=True)
+        prune_worktrees(repo)
         raise
     return dest
 
 
-def group_filter(member: tarfile.TarInfo, path: str) -> tarfile.TarInfo:
-    """The "tar" filter for a shared home: the group gets the owner's access, and directories keep the setgid that
-    makes what is created in them the group's."""
-    member = tarfile.tar_filter(member, path)
-    mode = group_mode(member.mode)
-    return member.replace(mode=mode | 0o070 | stat.S_ISGID if member.isdir() else mode, deep=False)
+def share_tree(root: Path) -> None:
+    """For a shared home: the group gets the owner's access, and directories keep the setgid that makes what is
+    created in them the group's."""
+    for folder, _, names in os.walk(root):
+        os.chmod(folder, group_mode(stat.S_IMODE(os.lstat(folder).st_mode)) | 0o070 | stat.S_ISGID)
+        for n in names:
+            p = Path(folder) / n
+            if not p.is_symlink():
+                p.chmod(group_mode(stat.S_IMODE(p.lstat().st_mode)))
+
+
+def prune_worktrees(repo: Repo) -> None:
+    """Forget worktrees of the clone whose folders are gone (removed copies)."""
+    if (repo.clone / "HEAD").is_file():
+        clone_git(repo, "worktree", "prune")
 
 
 def copy_state(copy: Path) -> dict[str, Any]:
@@ -174,7 +246,7 @@ def walk(copy: Path) -> list[str]:
             if (Path(root) / d).is_symlink():
                 dirs.remove(d)
                 names.append(d)
-        out += [str(rel / n) for n in names if not (rel == Path(".") and n == STATE)]
+        out += [str(rel / n) for n in names if not (rel == Path(".") and n in (STATE, ".git"))]
     return sorted(out)
 
 
@@ -320,28 +392,29 @@ def branch_head(repo: Repo, branch: str) -> str | None:
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
 
-def remote_tip(repo: Repo, base: str) -> str | None:
-    """The branch's commit on origin right now, read without writing anything; None when origin cannot be reached."""
+def remote_tip(repo: Repo, base: str, where: Path | None = None) -> str | None:
+    """The branch's commit on the remote right now, read without writing anything; None when it cannot be reached.
+    `where` is a repository whose `origin` to ask (the operator's checkout); by default `repo.remote` itself."""
     exe = shutil.which("git")
-    if not exe or not repo.path.is_dir():
+    if not exe:
         return None
-    r = subprocess.run(
-        [exe, "-C", str(repo.path), "ls-remote", "origin", f"refs/heads/{base}"], capture_output=True, text=True
-    )
+    cmd = [exe, "-C", str(where), "ls-remote", "origin"] if where else [exe, "ls-remote", repo.remote]
+    if where and not where.is_dir():
+        return None
+    r = subprocess.run([*cmd, f"refs/heads/{base}"], capture_output=True, text=True)
     return r.stdout.split()[0] if r.returncode == 0 and r.stdout.strip() else None
 
 
 def stale_copy_note(copy: Path) -> str:
-    """`checkout` exports the last fetched origin/<base>, and a fetch fails quietly in an agent's sandbox."""
+    """`checkout` fetches the clone first, but quietly goes on from the last fetch when it cannot reach the remote."""
     state = copy_state(copy)
     repo = get_repo(state["repo"])
     tip = remote_tip(repo, state["base"])
     if not tip or tip == state["base_sha"]:
         return ""
     return (
-        f"{copy} is {state['base']} at {state['base_sha'][:10]} but origin is at {tip[:10]}: this machine could not "
-        f"fetch, so its code is old. Have the operator run `git -C {repo.path} fetch origin {state['base']}`, "
-        "then check out again"
+        f"{copy} is {state['base']} at {state['base_sha'][:10]} but the remote is at {tip[:10]}: opsquire could not "
+        f"fetch, so its code is old. Run `opsquire repo clone {repo.name}` (it fetches), then check out again"
     )
 
 
@@ -351,7 +424,7 @@ def freshness(repo: Repo) -> str:
         branch = git(repo.path, "rev-parse", "--abbrev-ref", "HEAD").strip()
     except OpsquireError:
         return "unknown"
-    tip = remote_tip(repo, repo.base)
+    tip = remote_tip(repo, repo.base, repo.path)
     if not tip:
         return f"{branch}, origin not reachable"
     if git(repo.path, "rev-parse", "HEAD").strip() == tip:
@@ -388,8 +461,10 @@ def overlapping_prs(copy: Path, mine: set[str] | None = None) -> list[dict[str, 
 
 
 def drop(owner: str) -> None:
-    """Remove every repo copy of an ask (when the ask is finished)."""
+    """Remove every repo copy of an ask (when the ask is finished); the clones stay for the next checkout."""
     shutil.rmtree(copies_dir(owner), ignore_errors=True)
+    for repo in registry().values():
+        prune_worktrees(repo)
     parent = main_home() / COPIES
     if parent.is_dir() and not any(parent.iterdir()):
         parent.rmdir()
@@ -423,6 +498,8 @@ def scan_copy(copy: Path) -> CopyScan:
         rel = Path(root).relative_to(copy)
         for n in [*names, *(d for d in dirs if (Path(root) / d).is_symlink())]:
             if rel == Path(".") and n == STATE:
+                continue
+            if rel == Path(".") and n == ".git":
                 continue
             st = (Path(root) / n).lstat()
             last = max(last, st.st_mtime, st.st_ctime)
@@ -474,9 +551,15 @@ def export_end(ctimes: list[float]) -> float:
 
 
 def base_blobs(state: dict[str, Any]) -> dict[str, str]:
+    """Path -> blob id of the copy's base commit, from opsquire's clone; copies exported before the clone existed
+    (2026-11-29) were made from the operator's checkout, so that is where their commit is when the clone lacks it."""
     repo = get_repo(state["repo"])
+    try:
+        listing = clone_git(repo, "ls-tree", "-r", "-z", state["base_sha"])
+    except OpsquireError:
+        listing = git(repo.path, "ls-tree", "-r", "-z", state["base_sha"])
     out = {}
-    for line in git(repo.path, "ls-tree", "-r", "-z", state["base_sha"]).split("\0"):
+    for line in listing.split("\0"):
         if line:
             meta, path = line.split("\t", 1)
             if meta.split()[1] == "blob":
@@ -525,7 +608,26 @@ def prune_chat_copies(days: float, dry: bool = False) -> dict[str, list[dict[str
         if not dry:
             remove_copy(copy)
         removed.append(info)
+    if removed and not dry:
+        for repo in registry().values():
+            prune_worktrees(repo)
     return {"removed": removed, "kept": kept}
+
+
+def clone(names: list[str]) -> list[dict[str, str]]:
+    """Make (or fetch) opsquire's clone of each named repo, or of every registered one; for the operator's terminal,
+    where creating a repository is allowed."""
+    found = registry()
+    for n in names:
+        get_repo(n)
+    out = []
+    for repo in [found[n] for n in names] if names else list(found.values()):
+        made = not (repo.clone / "HEAD").is_file()
+        ensure_clone(repo)
+        if not made:
+            clone_git(repo, "fetch", "-q", "--prune", "origin")
+        out.append({"repo": repo.name, "clone": str(repo.clone), "action": "cloned" if made else "fetched"})
+    return out
 
 
 def size_text(n: int) -> str:

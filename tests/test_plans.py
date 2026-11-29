@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -350,6 +351,59 @@ class PlanTest(OpsTestCase):
         with mock.patch.dict(os.environ, self.env):
             self.assertEqual(schedule.done_steps(load_task(plan), runs_for(plan.name)), {})
 
+    def test_a_stopped_schedule_resumes_nothing_once_a_steps_arguments_change(self) -> None:
+        (one, two, three), steps, log = self.rerun_a_stopped_chain(lambda s: [s[0] | {"args": ["again"]}, *s[1:]])
+        self.assertEqual(steps, [(one, ["again"], "ok"), (two, [], "ok"), (three, [], "ok")])
+        self.assertEqual(log, "a a b c ")
+
+    def test_a_stopped_schedule_resumes_nothing_once_its_steps_are_reordered(self) -> None:
+        (one, two, three), steps, log = self.rerun_a_stopped_chain(lambda s: s[::-1])
+        self.assertEqual(steps, [(three, [], "ok"), (two, [], "ok"), (one, [], "ok")])
+        self.assertEqual(log, "a c b a ")
+
+    def test_a_stopped_schedule_resumes_nothing_once_it_has_fewer_steps(self) -> None:
+        (one, _, _), steps, log = self.rerun_a_stopped_chain(lambda s: s[:1])
+        self.assertEqual(steps, [(one, [], "ok")])
+        self.assertEqual(log, "a a ")
+
+    def rerun_a_stopped_chain(
+        self, edit: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
+    ) -> tuple[list[str], list[tuple[str, list[str], str]], str]:
+        """Stop an apply of one, two, three at two, edit the plan's steps, then pre-run and apply it again: nothing it
+        finished before the edit counts. Returns the step ids, the apply's (task, args, status) and the log."""
+        from opsquire import schedule
+        from opsquire.model import load_task
+        from opsquire.query import runs_for
+
+        log, flag = self.tmp / "log", self.tmp / "flag"
+        a = self.new("one", self.append_body(log, "a"), "--changes-prod", "--rollback", "x", "--no-verify")
+        b = self.new("two", self.append_body(log, "b", flag), "--changes-prod", "--rollback", "x", "--no-verify")
+        c = self.new("three", self.append_body(log, "c"), "--changes-prod", "--rollback", "x", "--no-verify")
+        plan = self.make_plan(a, b, c, name="chain")
+        self.assertEqual(self.cli("lint", plan.name).returncode, 0)
+        self.assertEqual(self.cli("run", plan.name).returncode, 0)
+        flag.touch()
+        self.assertEqual(self.cli("run", plan.name, "--apply").returncode, 1)
+        self.assertEqual(log.read_text(), "a ")
+        flag.unlink()
+        with mock.patch.dict(os.environ, self.env):
+            self.assertEqual(list(schedule.done_steps(load_task(plan), runs_for(plan.name))), [0])
+        meta = json.loads((plan / "meta.json").read_text())
+        (plan / "meta.json").write_text(json.dumps(meta | {"steps": edit(meta["steps"])}))
+        with mock.patch.dict(os.environ, self.env):
+            self.assertEqual(schedule.recovered(load_task(plan), runs_for(plan.name)), ({}, None))
+        pre = self.cli("run", plan.name)
+        self.assertEqual(pre.returncode, 0, pre.stderr)
+        rec = self.plan_rec(plan)
+        self.assertIsNone(rec["resumed_after"])
+        self.assertEqual([(s["status"], s.get("done_in")) for s in rec["steps"]], [("ok", None)] * len(rec["steps"]))
+        applied = self.cli("run", plan.name, "--apply")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        rec = self.plan_rec(plan)
+        self.assertEqual((rec["status"], rec["resumed_after"]), ("ok", None))
+        steps = [(s["task"], s["args"], s["status"]) for s in rec["steps"]]
+        return [a.name, b.name, c.name], steps, log.read_text()
+
     def test_schedule_runs_each_steps_verify_check_inside_the_apply(self) -> None:
         log = self.tmp / "log"
         a = self.new("deploy", self.append_body(log, "a"), "--changes-prod", "--rollback", "x")
@@ -460,6 +514,52 @@ class PlanTest(OpsTestCase):
         self.assertEqual(self.cli("run", plan.name).returncode, 0)
         self.assertEqual(self.cli("run", plan.name, "--apply").returncode, 0)
         self.assertTrue(marker.exists())
+
+    def test_a_plan_is_refused_whole_when_a_step_lacks_a_credential(self) -> None:
+        log = self.tmp / "log"
+        first = self.new("first", self.append_body(log, "a"), *self.CHANGING)
+        second = self.new("second", self.append_body(log, "b"), *self.CHANGING, "--cred", "X=metrics.prod.missing")
+        plan = self.make_plan(first, second, name="creds")
+        for args, mode in (((), "dry"), (("--apply", *self.NO_DRY), "apply")):
+            r = self.cli("run", plan.name, *args)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            rec = self.plan_rec(plan)
+            self.assertEqual((rec["mode"], rec["status"]), (mode, "blocked"))
+            self.assertEqual(rec["last_error"], f"step {second.name}: missing credential keys: metrics.prod.missing")
+            self.assertEqual(
+                [(s["task"], s["status"]) for s in rec["steps"]], [(first.name, "skipped"), (second.name, "skipped")]
+            )
+            for step in (first, second):
+                self.assertEqual(self.cli("runs", step.name, "--json").stdout.strip(), "[]")
+        self.assertFalse(log.exists())
+        self.creds.write_text(json.dumps({"metrics": {"prod": {"token": "SECRET-TOKEN-123456", "missing": "m"}}}))
+        r = self.cli("run", plan.name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.plan_rec(plan)["status"], "ok")
+
+    def test_a_resumed_plan_does_not_check_the_credentials_of_steps_it_finished(self) -> None:
+        log, flag = self.tmp / "log", self.tmp / "flag"
+        one = self.new("one", self.append_body(log, "a"), *self.CHANGING, "--cred", "T=metrics.prod.token")
+        two = self.new("two", self.append_body(log, "b", flag), *self.CHANGING)
+        plan = self.make_plan(one, two, name="chain")
+        self.assertEqual(self.cli("run", plan.name).returncode, 0)
+        flag.touch()
+        self.assertEqual(self.cli("run", plan.name, "--apply").returncode, 1)
+        flag.unlink()
+        self.creds.write_text(json.dumps({"metrics": {"prod": {}}}))
+        r = self.cli("run", plan.name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.plan_rec(plan)["resumed_after"], [1])
+        r = self.cli("run", plan.name, "--apply")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rec = self.plan_rec(plan)
+        self.assertEqual((rec["status"], rec["resumed_after"]), ("ok", [1]))
+        self.assertEqual(log.read_text(), "a b ")
+        r = self.cli("run", plan.name, "--from-start")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        rec = self.plan_rec(plan)
+        self.assertEqual(rec["status"], "blocked")
+        self.assertEqual(rec["last_error"], f"step {one.name}: missing credential keys: metrics.prod.token")
 
     def test_a_staged_task_walks_its_stages_from_the_inbox_and_checks_only_after_the_last(self) -> None:
         head = "import sys\n\nimport opsquire_helpers as sq\n\n"

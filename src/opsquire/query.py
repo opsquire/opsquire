@@ -962,9 +962,11 @@ def wait_for_run(
     timeout: float,
     progress: Callable[[str], None],
     decided: Callable[[], str | None] = lambda: None,
+    oldest: bool = False,
 ) -> dict[str, Any] | None:
-    """The next finished run of the task, None on timeout, or {"decided": why} when the task was abandoned or
-    superseded while no run of it was going."""
+    """The latest (with `oldest`, the oldest) run of the task started after `since` (newer than the latest run when
+    not given) once it finished, None on timeout, or {"decided": why} when the task was abandoned or superseded while
+    no run of it was going."""
     existing = runs_for(task_id)
     baseline = since or (str(existing[-1]["started"]) if existing else "")
     progress(f"waiting for a run of {task_id} started after {baseline or 'now'} (Ctrl-C to stop)")
@@ -974,7 +976,7 @@ def wait_for_run(
     while True:
         fresh = [r for r in runs_for(task_id) if str(r.get("started")) > baseline]
         if fresh:
-            rec = fresh[-1]
+            rec = fresh[0 if oldest else -1]
             gone = rec.get("last_error") == VANISHED
             lost = (lost or time.monotonic()) if gone else 0.0
             if rec.get("status") != "running" and not (gone and time.monotonic() - lost < VANISHED_GRACE):
