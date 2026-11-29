@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import stat
 import subprocess
 import sys
-import tarfile
 import time
 from pathlib import Path
 from unittest import mock
@@ -76,7 +74,6 @@ class RepoTest(OpsTestCase):
         (repo / "src/app.py").write_text("x = 1\npeer = True\n")
         git("commit", "-qam", "peer")
         head = git("rev-parse", "HEAD")
-        git("update-ref", "refs/remotes/origin/peer/review", head)
         state_path = self.tmp / "gh.json"
         state_path.write_text(
             json.dumps(
@@ -129,11 +126,7 @@ class RepoTest(OpsTestCase):
     def test_repo_pr_onto_a_branch_without_a_pr_does_not_repeat_the_commit(self) -> None:
         repo = self.code_repo()
         head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
-        subprocess.run(
-            ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/peer/review", head.strip()],
-            env=self.env,
-            check=True,
-        )
+        subprocess.run(["git", "-C", str(repo), "branch", "peer/review", head.strip()], env=self.env, check=True)
         (self.tmp / "gh.json").write_text(json.dumps({"refs": {"peer/review": head.strip()}, "commits": [], "prs": []}))
         copy = Path(self.cli("repo", "checkout", "shop", "--base", "peer/review").stdout.strip())
         (copy / "README.md").write_text("on top\n")
@@ -158,11 +151,7 @@ class RepoTest(OpsTestCase):
     def test_repo_pr_from_another_base_opens_the_pr_against_that_base(self) -> None:
         repo = self.code_repo()
         head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout
-        subprocess.run(
-            ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/peer/review", head.strip()],
-            env=self.env,
-            check=True,
-        )
+        subprocess.run(["git", "-C", str(repo), "branch", "peer/review", head.strip()], env=self.env, check=True)
         copy = Path(self.cli("repo", "checkout", "shop", "--base", "peer/review").stdout.strip())
         (copy / "README.md").write_text("on top\n")
         r = self.cli("repo", "pr", str(copy), "--title", "On top")
@@ -233,6 +222,7 @@ class RepoTest(OpsTestCase):
             sorted(p.name for p in (self.home / ".repos/chat").iterdir()),
             sorted(p.name for p in (later, touched_back, deleted, legacy)),
         )
+        self.assertEqual(sorted(self.worktrees()), sorted(map(str, (later, touched_back, deleted, legacy))))
 
     def test_the_daily_sweep_prunes_idle_chat_copies(self) -> None:
         self.offboard_env(offboard_after_days=1 / 86400)
@@ -285,7 +275,8 @@ class RepoTest(OpsTestCase):
         rec = json.loads(next((self.home / "var/asks").glob("*.json")).read_text())
         self.assertEqual([a["kind"] for a in rec["actions"]], ["RUN", "RUN", "PR"])
         self.assertEqual(self.gh_state()["commits"][0]["added"], {"README.md": "changed by the agent\n"})
-        self.assertFalse((self.home / ".repos").exists())
+        self.assertEqual([p.name for p in (self.home / ".repos").iterdir()], [".clones"], "only the clone stays")
+        self.assertEqual(len(self.worktrees()), 0, "the ask's worktree is unregistered from the clone")
 
     def test_home_commits_never_include_repo_copies(self) -> None:
         self.git_home()
@@ -303,24 +294,19 @@ class RepoTest(OpsTestCase):
         subprocess.run(["git", "init", "-q", "--bare", str(origin)], env=self.env, check=True)
         for cmd in (["remote", "add", "origin", str(origin)], ["push", "-q", "origin", "HEAD:refs/heads/main"]):
             subprocess.run(["git", "-C", str(repo), *cmd], env=self.env, check=True, capture_output=True)
+        cfg = json.loads((self.home / "repos.json").read_text())
+        cfg["repos"]["shop"]["remote"] = str(origin)
+        (self.home / "repos.json").write_text(json.dumps(cfg))
         listed = json.loads(self.cli("repo", "list", "--json").stdout)[0]
         self.assertIn("up to date", listed["local"])
         fresh = self.cli("repo", "checkout", "shop")
         self.assertEqual(fresh.stderr, "", "origin matches")
         copy = Path(fresh.stdout.strip())
 
-        other = self.tmp / "other"
-        subprocess.run(["git", "worktree", "add", "-q", "--detach", str(other)], cwd=repo, env=self.env, check=True)
-        (other / "moved.txt").write_text("x\n")
-        for cmd in (
-            ["add", "-A"],
-            ["commit", "-q", "-m", "moved"],
-            ["push", "-q", "origin", "HEAD:refs/heads/main"],
-        ):
-            subprocess.run(["git", "-C", str(other), *cmd], env=self.env, check=True, capture_output=True)
-        subprocess.run(
-            ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", "HEAD~0"], env=self.env, check=True
-        )
+        (repo / "moved.txt").write_text("x\n")
+        for cmd in (["add", "-A"], ["commit", "-q", "-m", "moved"], ["push", "-q", "origin", "HEAD:refs/heads/main"]):
+            subprocess.run(["git", "-C", str(repo), *cmd], env=self.env, check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "reset", "-q", "--hard", "HEAD~1"], env=self.env, check=True)
         listed = json.loads(self.cli("repo", "list", "--json").stdout)[0]
         self.assertRegex(listed["local"], r"1 behind origin/main")
         with mock.patch.dict(os.environ, {"OPSQUIRE_HOME": str(self.home)}):
@@ -328,7 +314,9 @@ class RepoTest(OpsTestCase):
 
             note = repos.stale_copy_note(copy)
         self.assertIn("could not fetch", note)
-        self.assertIn(f"git -C {repo} fetch origin main", note)
+        self.assertIn("opsquire repo clone shop", note)
+        newer = Path(self.cli("repo", "checkout", "shop").stdout.strip())
+        self.assertTrue((newer / "moved.txt").is_file(), "the next checkout fetches the clone first")
 
         (copy / "src/app.py").write_text("x = 3\n")
         (self.tmp / "gh.json").write_text(
@@ -374,20 +362,71 @@ class RepoTest(OpsTestCase):
 
     @LINUX_ONLY
     def test_a_shared_homes_repo_copies_keep_the_groups_access(self) -> None:
-        from opsquire import repos
-
         self.assertEqual(self.cli("share", self.own_group()).returncode, 0)
-        archive = self.tmp / "repo.tar"
-        with tarfile.open(archive, "w") as tar:
-            folder = tarfile.TarInfo("pkg")
-            folder.type, folder.mode = tarfile.DIRTYPE, 0o755
-            tar.addfile(folder)
-            script = tarfile.TarInfo("pkg/run.sh")
-            script.mode, script.size = 0o755, 5
-            tar.addfile(script, io.BytesIO(b"echo\n"))
-        dest = self.home / "copy"
-        dest.mkdir()
-        with mock.patch.dict(os.environ, self.env), tarfile.open(archive) as tar:
-            tar.extractall(dest, filter=repos.group_filter)
-        self.assertEqual(stat.S_IMODE((dest / "pkg").stat().st_mode), 0o2775)
-        self.assertEqual(stat.S_IMODE((dest / "pkg/run.sh").stat().st_mode), 0o775)
+        repo = self.code_repo()
+        (repo / "pkg").mkdir()
+        (repo / "pkg/run.sh").write_text("echo\n")
+        (repo / "pkg/run.sh").chmod(0o755)
+        for cmd in (["add", "-A"], ["commit", "-q", "-m", "script"]):
+            subprocess.run(["git", "-C", str(repo), *cmd], env=self.env, check=True, capture_output=True)
+        copy = self.checkout_copy()
+        self.assertEqual(stat.S_IMODE((copy / "pkg").stat().st_mode), 0o2775)
+        self.assertEqual(stat.S_IMODE((copy / "pkg/run.sh").stat().st_mode), 0o775)
+        self.assertEqual(stat.S_IMODE((copy / "README.md").stat().st_mode) & 0o060, 0o060)
+
+    def worktrees(self) -> list[str]:
+        """The clone's worktrees (copies), its bare entry left out."""
+        out = subprocess.run(
+            ["git", "-C", str(self.home / ".repos/.clones/shop.git"), "worktree", "list", "--porcelain"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return [line.split(" ", 1)[1] for line in out.splitlines() if line.startswith("worktree ")][1:]
+
+    def test_checkouts_are_worktrees_of_one_clone_and_leave_the_operators_checkout_alone(self) -> None:
+        repo = self.code_repo()
+
+        def refs() -> str:
+            cmd = ["git", "-C", str(repo), "for-each-ref"]
+            return subprocess.run(cmd, env=self.env, capture_output=True, text=True, check=True).stdout
+
+        before = refs()
+        first, second = self.checkout_copy(), self.checkout_copy()
+        clone = self.home / ".repos/.clones/shop.git"
+        self.assertTrue((clone / "HEAD").is_file())
+        (clone / "marker").write_text("same clone\n")
+        third = self.checkout_copy()
+        self.assertTrue((clone / "marker").is_file(), "later checkouts reuse the clone")
+        self.assertEqual(sorted(self.worktrees()), sorted(map(str, (first, second, third))))
+        log = subprocess.run(["git", "-C", str(first), "log", "--format=%s"], capture_output=True, text=True)
+        self.assertEqual(log.stdout.strip(), "base", "a copy has the repo's history")
+        status = subprocess.run(["git", "-C", str(first), "status", "--porcelain"], capture_output=True, text=True)
+        self.assertEqual(status.stdout, "", "the copy's opsquire state file is excluded")
+        self.assertEqual(refs(), before, "nothing is fetched into the operator's checkout")
+        wt = subprocess.run(["git", "-C", str(repo), "worktree", "list"], capture_output=True, text=True)
+        self.assertEqual(len(wt.stdout.splitlines()), 1)
+
+    def test_repo_clone_makes_the_clone_then_fetches_it(self) -> None:
+        repo = self.code_repo()
+        r = self.cli("repo", "clone", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d["action"] for d in json.loads(r.stdout)], ["cloned"])
+        (repo / "README.md").write_text("newer\n")
+        subprocess.run(["git", "-C", str(repo), "commit", "-qam", "newer"], env=self.env, check=True)
+        r = self.cli("repo", "clone", "shop", "--json")
+        self.assertEqual([d["action"] for d in json.loads(r.stdout)], ["fetched"], r.stderr)
+        self.assertEqual((self.checkout_copy() / "README.md").read_text(), "newer\n")
+        self.assertNotEqual(self.cli("repo", "clone", "nope").returncode, 0)
+
+    def test_a_clone_that_cannot_be_made_says_how_and_leaves_nothing_behind(self) -> None:
+        self.code_repo()
+        cfg = json.loads((self.home / "repos.json").read_text())
+        cfg["repos"]["shop"]["remote"] = str(self.tmp / "missing")
+        (self.home / "repos.json").write_text(json.dumps(cfg))
+        r = self.cli("repo", "checkout", "shop")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("opsquire repo clone shop", r.stderr)
+        clones = self.home / ".repos/.clones"
+        self.assertEqual(list(clones.iterdir()) if clones.is_dir() else [], [])

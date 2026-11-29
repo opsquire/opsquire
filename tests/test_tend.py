@@ -11,6 +11,8 @@ from typing import Any
 
 from support import OpsTestCase, free_port
 
+from opsquire import tend
+
 PARSE = (
     "def parse(text: str) -> dict[str, str]:\n"
     '    """Rows of key=value."""\n'
@@ -75,6 +77,11 @@ class TendTest(OpsTestCase):
             ],
             "a docstring, comments and layout do not hide a copy; loading code by hand is not counted as one",
         )
+        self.assertEqual(
+            rep["copies"][0]["places"],
+            [f"{self.FIRST}/main.py:1", f"{self.SECOND}/main.py:3", "web1_lib/main.py:1"],
+            "each copy names its file and first line, so the agent opens the function that was found",
+        )
         self.assertEqual(rep["hand_imports"], [{"id": "web1_loader", "kind": "general", "files": ["main.py"]}])
         self.assertEqual(rep["untested"], ["web1_loader", "web1_old"])
         self.assertEqual(rep["unused"], ["web1_old"], "web1_loader is new, web1_lib has open users")
@@ -88,6 +95,9 @@ class TendTest(OpsTestCase):
         self.assertEqual(rows["web1_old"]["last_used"], None)
         self.assertTrue((self.home / "var/tend-cache.json").is_file())
         self.assertEqual(self.tend()["copies"], rep["copies"], "the cached fingerprints give the same answer")
+        cache = self.home / "var/tend-cache.json"
+        cache.write_text(json.dumps({k: [b[:3] for b in v] for k, v in json.loads(cache.read_text()).items()}))
+        self.assertEqual(self.tend()["copies"], rep["copies"], "a cache without first lines is parsed again")
 
         text = self.cli("tend").stdout
         self.assertIn("parse (7 lines) in 3 folders; defined in web1_lib", text)
@@ -123,6 +133,17 @@ class TendTest(OpsTestCase):
         (lib / "main.py").write_text(PARSE.replace("rows: dict[str, str] = {}", "rows: dict[str, str] = dict()"))
         self.assertEqual(findings(), [(["web1_lib"], False)], "a library's drifted copy is still its home, by name")
 
+        (lib / "main.py").write_text(PARSE.replace("def parse(", "def rows(").replace("= {}", "= dict()"))
+        self.assertEqual(findings(), [([], True)], "renamed and reshaped, the library is no longer recognised")
+        self.assertIn("whose meta.json `holds` lists these places", tend.brief(self.tend()))
+        meta = json.loads((lib / "meta.json").read_text())
+        (lib / "meta.json").write_text(json.dumps(meta | {"holds": [f"{self.FIRST}/main.py:1"]}))
+        self.assertEqual(findings(), [(["web1_lib"], False)], "a library that lists one place of the copy holds it")
+        self.assertNotIn("holds lists", self.cli("lint", "web1_lib").stdout)
+        task = self.home / "tasks/2026-11" / self.FIRST / "meta.json"
+        task.write_text(json.dumps(json.loads(task.read_text()) | {"holds": ["x"]}))
+        self.assertIn("holds lists the copies a general script replaces", self.cli("lint", self.FIRST).stdout)
+
     def test_tend_fix_waits_for_the_last_upkeep_ask_to_be_finished(self) -> None:
         self.git_home()
         self.agents_file()
@@ -151,7 +172,7 @@ class TendTest(OpsTestCase):
         call = json.loads(log.read_text().splitlines()[0])
         prompt, argv = call["prompt"], call["argv"]
         self.assertIn("Change how code is shared, never what it does", prompt)
-        self.assertIn("parse (7 lines) is defined in web1_lib and copied into", prompt)
+        self.assertIn(f"parse (7 lines) is defined in web1_lib and copied into {self.FIRST}/main.py:1, ", prompt)
         self.assertIn("web1_loader loads general scripts by hand (importlib or sys.path) in main.py", prompt)
         self.assertIn("web1_old has no tests", prompt)
         self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "10.00", "the cap reaches the agent itself")
