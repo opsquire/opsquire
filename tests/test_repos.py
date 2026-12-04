@@ -63,6 +63,25 @@ class RepoTest(OpsTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.gh_state()["commits"][2]["deleted"], ["src/new.py"], "a pushed new file can go again")
 
+    def test_repo_pr_sends_only_what_git_would_commit_and_drops_its_new_branch_when_the_commit_fails(self) -> None:
+        self.code_repo()
+        copy = self.checkout_copy()
+        (copy / ".gitignore").write_text("target/\n")
+        (copy / "target/debug").mkdir(parents=True)
+        (copy / "target/debug/handler").write_bytes(b"build output")
+        (copy / "README.md").write_text("changed\n")
+        self.env["FAKE_GH_GRAPHQL_FAIL"] = "1"
+        r = self.cli("repo", "pr", str(copy), "--title", "Change readme")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("HTTP 499", r.stderr)
+        self.assertEqual(self.gh_state()["refs"], {}, "the branch made for the failed commit is gone again")
+        del self.env["FAKE_GH_GRAPHQL_FAIL"]
+        r = self.cli("repo", "pr", str(copy), "--title", "Change readme")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.gh_state()["commits"][0]["added"], {".gitignore": "target/\n", "README.md": "changed\n"})
+        r = self.cli("repo", "prune", "--days", "0", "--dry", "--json")
+        self.assertEqual([c["path"] for c in json.loads(r.stdout)["removed"]], [str(copy)], "build output is no edit")
+
     def test_repo_checkout_of_another_branch_commits_onto_it_only_while_it_is_unmoved(self) -> None:
         repo = self.code_repo()
 

@@ -210,6 +210,94 @@ class PolicyTest(OpsTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout), [0, ["apply"], [0]])
 
+    def auto_run(self) -> list[list[Any]]:
+        """The console's auto-run once over the inbox: each job's task, mode and exit code."""
+        code = (
+            "import json\nfrom opsquire.jobs import Jobs\nfrom opsquire.state import state\n"
+            "jobs = Jobs().auto_run(state()['inbox'])\n"
+            "print(json.dumps([[j.task_id, j.mode, j.proc.wait(timeout=100) if j.proc else None] for j in jobs]))"
+        )
+        r = subprocess.run([sys.executable, "-c", code], env=self.env, capture_output=True, text=True, timeout=150)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        started: list[list[Any]] = json.loads(r.stdout)
+        return started
+
+    def test_an_auto_run_apply_runs_its_verify_check_under_the_same_rule_and_closes_the_task(self) -> None:
+        self.assertEqual(self.cli("policy", "--tier", "dev", "dev-*").returncode, 0)
+        self.assertEqual(self.cli("policy", "--auto", "dev", "apply").returncode, 0)
+        folder = self.new(
+            "verified", "print(1)\n", "--target", "dev-1", "--changes-prod", "--rollback", "undo", area="dev-1"
+        )
+        (folder / "verify.py").write_text("import opsquire_helpers as sq\n\nsq.target('dev-1', 'ok', 'live')\n")
+        self.assertEqual(self.cli("lint", folder.name).returncode, 0)
+        self.assertEqual(self.cli("run", folder.name).returncode, 0)
+        self.hand_over(folder.name, "--apply")
+        self.assertEqual(self.auto_run(), [[folder.name, "apply", 0]])
+        rule = {"tier": "dev", "mode": "apply", "by": "auto-run"}
+        runs = json.loads(self.cli("runs", folder.name, "--json").stdout)
+        self.assertEqual(
+            [(r["mode"], r["status"], r["origin"], r["policy"]) for r in runs],
+            [("dry", "ok", "terminal", None), ("apply", "ok", "console", rule), ("verify", "ok", "console", rule)],
+        )
+        outcome = json.loads((folder / "meta.json").read_text())["outcome"]
+        self.assertEqual((outcome["state"], outcome["closed_by"]), ("done", "opsquire run (auto)"))
+
+    def test_an_auto_run_apply_of_a_staged_task_runs_each_stages_dry_run_under_the_same_rule(self) -> None:
+        self.assertEqual(self.cli("policy", "--tier", "dev", "dev-*").returncode, 0)
+        self.assertEqual(self.cli("policy", "--auto", "dev", "apply").returncode, 0)
+        stages = ("--stage", "build", "--stage", "deploy")
+        tid = self.new("staged", "print(1)\n", "--target", "dev-1", *self.CHANGING, *stages, area="dev-1").name
+        self.assertEqual(self.cli("lint", tid).returncode, 0)
+        self.assertEqual(self.cli("run", tid).returncode, 0)
+        self.hand_over(tid, "--apply")
+        self.assertEqual(self.auto_run(), [[tid, "apply", 0]])
+        rule = {"tier": "dev", "mode": "apply", "by": "auto-run"}
+        runs = json.loads(self.cli("runs", tid, "--json").stdout)[1:]
+        self.assertEqual(
+            [(r["mode"], r["argv"], r["status"], r["origin"], r["policy"]) for r in runs],
+            [
+                ("dry", ["build"], "ok", "console", rule),
+                ("apply", ["build"], "ok", "console", rule),
+                ("dry", ["deploy"], "ok", "console", rule),
+                ("apply", ["deploy"], "ok", "console", rule),
+            ],
+        )
+
+    def test_an_auto_run_plan_dry_run_runs_its_read_steps_under_the_same_rule(self) -> None:
+        self.assertEqual(self.cli("policy", "--tier", "dev", "dev-*").returncode, 0)
+        self.assertEqual(self.cli("policy", "--auto", "dev", "dry").returncode, 0)
+        read = self.new("check", "print(1)\n", "--target", "dev-2", area="dev-2")
+        change = self.new("change", "print(1)\n", "--target", "dev-1", *self.CHANGING, area="dev-1")
+        plan = self.make_plan(read, change)
+        self.assertEqual(self.cli("lint", plan.name).returncode, 0)
+        self.hand_over(plan.name)
+        item = self.inbox_item(plan.name) or {}
+        self.assertEqual((item.get("next"), item.get("tier"), item.get("auto")), ("dry", "dev", True))
+        self.assertEqual(self.auto_run(), [[plan.name, "dry", 0]])
+        rec = self.plan_rec(plan)
+        self.assertEqual(
+            (rec["mode"], rec["status"], rec["policy"]), ("dry", "ok", {"tier": "dev", "mode": "dry", "by": "auto-run"})
+        )
+        self.assertEqual([(s["status"], s["mode"]) for s in rec["steps"]], [("ok", "read"), ("ok", "dry")])
+        step = self.last(read.name)
+        self.assertEqual((step["origin"], step["policy"]["mode"]), ("console", "dry"))
+
+    def test_a_run_the_console_started_by_policy_runs_no_other_mode(self) -> None:
+        self.assertEqual(self.cli("policy", "--tier", "dev", "dev-*").returncode, 0)
+        self.assertEqual(self.cli("policy", "--auto", "dev", "read", "dry").returncode, 0)
+        tid = self.new("only-dry", "print(1)\n", "--target", "dev-1", *self.CHANGING, area="dev-1").name
+        self.assertEqual(self.cli("run", tid).returncode, 0)
+        for started, mode, args in (("dry", "apply", ("--apply",)), ("read", "dry", ())):
+            self.env["OPSQUIRE_POLICY"] = json.dumps({"tier": "dev", "mode": started})
+            r = self.cli("run", tid, *args)
+            del self.env["OPSQUIRE_POLICY"]
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            rec = self.last(tid)
+            self.assertEqual((rec["mode"], rec["status"]), (mode, "blocked"))
+            self.assertTrue(
+                rec["last_error"].startswith(f"the console started this {mode} by policy"), rec["last_error"]
+            )
+
     def test_each_new_checkpoint_goes_to_the_operators_command_and_audit_says_how_it_went(self) -> None:
         sink = self.tmp / "kept-elsewhere.txt"
         script = (

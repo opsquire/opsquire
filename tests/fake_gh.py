@@ -27,12 +27,18 @@ if args[:3] == ["api", "-X", "POST"]:
     state["refs"][fields["ref"].removeprefix("refs/heads/")] = fields["sha"]
     save()
     print("{}")
+elif args[:3] == ["api", "-X", "DELETE"]:
+    state["refs"].pop(args[3].split("/git/refs/heads/", 1)[1])
+    save()
 elif args[0] == "api" and "/git/ref/heads/" in args[1]:
     branch = args[1].split("/git/ref/heads/", 1)[1]
     if branch not in state["refs"]:
         print("Not Found", file=sys.stderr)
         sys.exit(1)
     print(state["refs"][branch])
+elif args[:2] == ["api", "graphql"] and os.environ.get("FAKE_GH_GRAPHQL_FAIL"):
+    print("gh: HTTP 499", file=sys.stderr)
+    sys.exit(1)
 elif args[:2] == ["api", "graphql"]:
     inp = json.loads(sys.stdin.read())["variables"]["input"]
     branch = inp["branch"]["branchName"]

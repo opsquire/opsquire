@@ -191,6 +191,28 @@ class LifecycleTest(OpsTestCase):
             self.assertFalse(needs_decision(suggested | out, failed, set()), out)
         self.assertFalse(needs_decision(suggested, failed, {"t"}), "waiting in the inbox, or running")
 
+    def test_a_done_task_that_failed_since_is_not_settled(self) -> None:
+        from opsquire.state import is_settled
+
+        done: dict[str, Any] = {"status": "done", "outcome": None, "changes_prod": False}
+        failed = {"status": "failed", "started": "2026-12-02T17:22:07Z"}
+        self.assertTrue(is_settled(done, {"status": "ok"}))
+        self.assertFalse(is_settled(done, failed), "a read task reused after it settled, and failed")
+        closed = done | {"outcome": {"state": "done", "closed": "2026-12-02T18:00:00Z"}}
+        self.assertTrue(is_settled(closed, failed), "closed again after the failure")
+        self.assertTrue(is_settled(done | {"status": "superseded"}, failed))
+
+    def test_a_settled_read_task_that_fails_when_reused_needs_a_decision(self) -> None:
+        body = "import sys\n\nsys.exit(1 if sys.argv[1:] == ['bad'] else 0)\n"
+        tid = self.new("reused-read", body).name
+        self.cli("run", tid)
+        self.assertEqual(self.cli("run", tid, "--", "bad").returncode, 1)
+        view = json.loads(self.cli("threads", "--json").stdout)["tasks"][tid]
+        self.assertEqual((view["settled"], view["decide"]), (False, True))
+        self.cli("run", tid)
+        view = json.loads(self.cli("threads", "--json").stdout)["tasks"][tid]
+        self.assertEqual((view["settled"], view["decide"]), (True, False))
+
     def test_judge_due_judges_every_task_that_needs_a_decision_and_survives_a_failure(self) -> None:
         self.agents_file(model_argv=["--model", "{model}"], models={"quick": {"id": "m-quick"}})
         failing = "import opsquire_helpers as sq\n\nsq.target('web1', 'failed', 'refused')\n"
@@ -626,6 +648,30 @@ class LifecycleTest(OpsTestCase):
         self.assertEqual(shown(step)["meta"]["abandoned_reason"], f"abandoned with plan {plan}: dropped")
         with self.assertRaises(OpsquireError):
             abandon_waiting(ran, "again")
+
+    def test_a_staged_item_stopped_before_its_script_offers_to_run_again_and_abandons_like_any_other(self) -> None:
+        from opsquire.close import abandon_waiting
+        from opsquire.model import NOT_STARTED
+
+        self.enterContext(mock.patch.dict(os.environ, self.env))
+        args = ("--changes-prod", "--rollback", "x", "--no-verify", "--stage", "build", "--stage", "deploy")
+        body = "import sys\n\nimport opsquire_helpers as sq\n\nsq.target('web1', 'ok', sys.argv[1])\n"
+        tid = self.new("walk", body, *args).name
+        self.assertEqual(self.cli("lint", tid).returncode, 0)
+        self.assertEqual(self.cli("run", tid, "--", "build").returncode, 0)
+        self.hand_over(tid, "--apply")
+        item = self.inbox_item(tid)
+        assert item is not None
+        self.assertEqual((item["stages"], item["stopped"]), (["build", "deploy"], False))
+        folder = next(self.home.glob(f"var/runs/{tid}/*"))
+        record = json.loads((folder / "run.json").read_text())
+        (folder / "run.json").write_text(json.dumps(record | {"status": "interrupted", "last_error": NOT_STARTED}))
+        item = self.inbox_item(tid)
+        assert item is not None
+        self.assertTrue(item["stopped"], "nothing ran, so the card offers Run again and Abandon")
+        abandon_waiting(tid, "not needed after all")
+        self.assertIsNone(self.inbox_item(tid))
+        self.assertEqual(json.loads(self.cli("show", tid, "--json").stdout)["status"], "abandoned")
 
     def test_close_refuses_general_scripts(self) -> None:
         self.assertEqual(self.cli("new", "web1", "shared-bit", "--general", "--purpose", "g").returncode, 0)
@@ -1153,6 +1199,22 @@ class LifecycleTest(OpsTestCase):
         self.assertEqual(self.cli("hold", two.name, "--why", "later").returncode, 0)
         self.assertEqual(self.cli("hold", two.name, "--release").returncode, 0)
         self.assertNotIn("hold", json.loads((two / "meta.json").read_text()))
+
+    def test_a_plans_hold_spares_a_step_handed_over_since_and_ends_when_the_plan_closes(self) -> None:
+        one = self.new("one", "print(1)\n")
+        two = self.new("two", "print(2)\n", *self.CHANGING)
+        for name in ("one", "two"):
+            self.assertEqual(self.cli("lint", name).returncode, 0)
+        flow, golive = self.make_plan(one, name="flow"), self.make_plan(two, name="golive")
+        for plan in (flow, golive):
+            self.assertEqual(self.cli("lint", plan.name).returncode, 0)
+            self.assertEqual(self.cli("hold", plan.name, "--why", "later").returncode, 0)
+        self.hand_over(one.name)
+        self.assertIsNotNone(self.inbox_item(one.name), "its own handover since the plan's hold wins")
+        r = self.cli("supersede", golive.name, "--by", flow.name, "--note", "flow covers it")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.hand_over(two.name)
+        self.assertIsNotNone(self.inbox_item(two.name), "a closed plan holds nothing")
 
     def test_a_handover_held_until_later_comes_back_when_the_hold_ends(self) -> None:
         folder = self.new("check", "print(1)\n", *self.CHANGING)

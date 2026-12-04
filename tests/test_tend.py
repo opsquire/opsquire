@@ -12,6 +12,7 @@ from typing import Any
 from support import OpsTestCase, free_port
 
 from opsquire import tend
+from opsquire.model import TEMPLATES_DIR
 
 PARSE = (
     "def parse(text: str) -> dict[str, str]:\n"
@@ -104,6 +105,20 @@ class TendTest(OpsTestCase):
         self.assertIn("web1_loader: main.py", text)
         self.assertIn("web1_old   (opsquire offboard web1_old)", text)
         self.assertIn("4 findings an agent can fix: opsquire tend --fix (at most $10)", text)
+
+    def test_unchanged_task_templates_are_not_reported_as_copies(self) -> None:
+        entry = (TEMPLATES_DIR / "main.py").read_text()
+        read = (TEMPLATES_DIR / "read.py").read_text()
+        verify = (TEMPLATES_DIR / "verify.py").read_text()
+        for tid in (self.FIRST, self.SECOND, self.USER):
+            folder = self.fixture(tid, "placeholder", body=entry)
+            (folder / "verify.py").write_text(verify)
+            (folder / "read_payload.py").write_text(read)
+            (folder / "shared.py").write_text(PARSE)
+
+        copies = self.tend()["copies"]
+        self.assertEqual([c["names"] for c in copies], [["parse"]])
+        self.assertEqual(self.tend()["copies"], copies)
 
     def test_only_open_copies_and_twin_libraries_are_left_for_an_agent(self) -> None:
         test = (

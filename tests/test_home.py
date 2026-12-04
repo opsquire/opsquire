@@ -79,7 +79,8 @@ class HomeTest(OpsTestCase):
             self.assertIn(f"not writing {self.config} for the temporary home {demo}", r.stderr)
             self.assertEqual(json.loads(self.config.read_text()), operator, args)
         self.assertFalse(demo.exists())
-        self.env["XDG_CONFIG_HOME"] = str(scratch / "cfg")
+        self.env |= {"XDG_CONFIG_HOME": str(scratch / "cfg"), "HOME": str(scratch), "CLAUDE_CONFIG_DIR": str(scratch)}
+        self.env["PYTHONUSERBASE"] = os.environ.get("PYTHONUSERBASE", str(Path.home() / ".local"))
         r = self.cli("init", str(demo))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(json.loads((scratch / "cfg/opsquire/config.json").read_text())["home"], str(demo))
@@ -231,20 +232,34 @@ class HomeTest(OpsTestCase):
         self.env |= {"GIT_CONFIG_GLOBAL": str(gitconfig), "GIT_CONFIG_NOSYSTEM": "1"}
         skills = [self.tmp / "claude/skills/opsquire/SKILL.md", self.tmp / "user/.claude/skills/opsquire/SKILL.md"]
         r = self.cli("integrate", "--dry-run")
+        self.assertNotIn("codex skill", r.stdout, "no Codex home, no Codex skill")
+        (self.tmp / "codex").mkdir()
+        skills.append(self.tmp / "codex/skills/opsquire/SKILL.md")
+        r = self.cli("integrate", "--dry-run")
         self.assertEqual(r.stdout.count("claude skill: would be installed"), 2)
+        self.assertEqual(r.stdout.count("codex skill: would be installed"), 1)
         self.assertIn("home repo: would initialize", r.stdout)
         self.assertFalse(any(s.exists() for s in skills) or (self.home / ".git").exists())
         r = self.cli("integrate")
         self.assertEqual(r.stdout.count("claude skill: installed"), 2)
+        self.assertEqual(r.stdout.count("codex skill: installed"), 1)
         want = (ROOT / "src/opsquire/data/skills/opsquire/SKILL.md").read_text().split("If your shell")[0]
         self.assertTrue(all(s.read_text().startswith(want) and "{{" not in s.read_text() for s in skills))
         self.assertIn("var/", (self.home / ".gitignore").read_text())
         self.assertEqual(len(self.git("log", "--oneline").splitlines()), 1)
         r = self.cli("integrate")
         self.assertEqual(r.stdout.count("claude skill: unchanged"), 2)
+        self.assertEqual(r.stdout.count("codex skill: unchanged"), 1)
         self.assertIn("home repo: local-only git repository", r.stdout)
         self.git("remote", "add", "origin", "https://example.com/x.git")
         self.assertIn("refusing: it has remotes (origin)", self.cli("integrate").stdout)
+
+    def test_the_skills_frontmatter_is_plain_yaml_that_every_agent_parses(self) -> None:
+        head = (ROOT / "src/opsquire/data/skills/opsquire/SKILL.md").read_text().split("---")[1]
+        for line in head.strip().splitlines():
+            value = line.partition(": ")[2]
+            quoted = len(value) > 1 and value[0] == value[-1] == "'" and "'" not in value[1:-1].replace("''", "")
+            self.assertTrue(quoted or (": " not in value and " #" not in value), line)
 
     def test_lint_pass_commits_the_ready_version(self) -> None:
         self.git_home()

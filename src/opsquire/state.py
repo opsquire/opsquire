@@ -16,6 +16,7 @@ from . import chatread, handover, locks, policy, repos, schedule
 from .docs import final_mode, run_stats
 from .lint import asks_first, last_lint
 from .model import (
+    NOT_STARTED,
     Meta,
     OpsquireError,
     Task,
@@ -284,13 +285,22 @@ def agent_work(tasks: list[Task], asks: list[dict[str, Any]]) -> dict[str, dict[
     return out
 
 
-def is_settled(view: dict[str, Any]) -> bool:
+def is_settled(view: dict[str, Any], last_run: dict[str, Any] | None) -> bool:
     """A task is settled when its end is recorded: closed, retired, or a read-only task that ran ok. A changing task
-    whose apply ran ok still waits for `opsquire close` to say what really ended up live."""
+    whose apply ran ok still waits for `opsquire close` to say what really ended up live, and a done task that failed
+    since is open again."""
     status = str(view["status"])
-    if status not in CLOSED:
+    if status not in CLOSED or failed_since_settled(view, last_run):
         return False
     return bool(view["outcome"]) or not view["changes_prod"] or status in ("superseded", "archived")
+
+
+def failed_since_settled(view: dict[str, Any], last_run: dict[str, Any] | None) -> bool:
+    """A done task run again after it settled (a read task reused for a new request, say) whose last run did not end
+    ok. Closing the task again, or a later run that ends ok, settles it again."""
+    if view["status"] not in ("done", "partial") or last_run is None or last_run.get("status") in ("ok", "running"):
+        return False
+    return str(last_run.get("started") or "") > str((view["outcome"] or {}).get("closed") or "")
 
 
 def needs_decision(view: dict[str, Any], last_run: dict[str, Any] | None, busy: set[str]) -> bool:
@@ -665,6 +675,11 @@ def preparing_item(task: Task, view: dict[str, Any], ready: dict[str, Any]) -> d
     }
 
 
+def stopped(runs: list[dict[str, Any]]) -> bool:
+    """The operator stopped its last run before the script started, so nothing ran: run it again or abandon it."""
+    return bool(runs) and runs[-1].get("status") == "interrupted" and runs[-1].get("last_error") == NOT_STARTED
+
+
 def change_note(task: Task, runs: list[dict[str, Any]]) -> dict[str, Any] | None:
     """What changed in the task's code since its last run: the handover's words when one was given since that run,
     and the files. None when it never ran or nothing changed."""
@@ -761,7 +776,7 @@ def state(at: dt.datetime | None = None, with_offboarded: bool = False) -> dict[
             "path": str(t.folder),
             "in_schedule": None,
         }
-        task_views[t.id]["settled"] = is_settled(task_views[t.id])
+        task_views[t.id]["settled"] = is_settled(task_views[t.id], trs[-1] if trs else None)
         task_views[t.id]["agents"]["operator_s"] = round(sum(float(r.get("duration_s") or 0) for r in trs), 1)
     by_id = {t.id: t for t in tasks}
     threads: dict[str, dict[str, Any]] = {}
@@ -826,9 +841,11 @@ def state(at: dt.datetime | None = None, with_offboarded: bool = False) -> dict[
             )
     holds = {t.id: kept for t in tasks if (kept := handover.held(t, at))}
     for t in tasks:
-        if t.id in holds:
+        if t.id in holds and task_views[t.id]["status"] not in CLOSED:
             for step in t.meta.steps or [] if t.meta else []:
-                holds.setdefault(str(step.get("task")), {**holds[t.id], "plan": t.id})
+                sid = str(step.get("task"))
+                if sid in by_id and not handover.handed_since(by_id[sid], holds[t.id]["at"]):
+                    holds.setdefault(sid, {**holds[t.id], "plan": t.id})
     for tid, kept in holds.items():
         if tid in task_views:
             task_views[tid]["held"] = kept
@@ -911,6 +928,7 @@ def state(at: dt.datetime | None = None, with_offboarded: bool = False) -> dict[
                     if handed
                     else None,
                     "changed_note": change_note(t, task_runs),
+                    "stopped": stopped(task_runs),
                     "shared_changed": readiness(t)["shared"],
                 }
             )

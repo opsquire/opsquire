@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .model import (
+    TEMPLATES_DIR,
     Task,
     all_task_folders,
     iso,
@@ -72,14 +73,18 @@ def scripts(task: Task) -> list[Path]:
     ]
 
 
-def bodies(path: Path, old: dict[str, Any], used: dict[str, Any]) -> list[tuple[str, str, int, int]]:
+def bodies(
+    path: Path, old: dict[str, Any], used: dict[str, Any], templates: set[str]
+) -> list[tuple[str, str, int, int]]:
     """(name, fingerprint, lines, first line) of every function of at least COPY_MIN_LINES lines; the fingerprint
     ignores a docstring, comments and layout, nothing else. Loading shared code by hand is reported apart, so it is
-    left out. Cached by the file's content (`old` as read, `used` what this report needs), as parsing a home takes
-    seconds."""
+    left out. Unchanged starter files are skipped. Cached by the file's content (`old` as read, `used` what this
+    report needs), as parsing a home takes seconds."""
     try:
         text = path.read_text(errors="replace")
     except OSError:
+        return []
+    if text in templates:
         return []
     digest = hashlib.sha256(text.encode()).hexdigest()
     if digest not in used:
@@ -116,10 +121,11 @@ def copies(tasks: list[tuple[Task, str]], old: dict[str, Any], used: dict[str, A
     is the only one), and so does one whose meta `holds` lists a place of the copy, as one helper can replace copies
     that differ. It is left for an agent only while no general script holds it, two hold it statement for
     statement, or an open folder outside them keeps a copy: settled tasks stay as they are."""
+    templates = {(TEMPLATES_DIR / name).read_text() for name in ("main.py", "read.py", "verify.py")}
     found: dict[str, list[tuple[str, str, int, Task, bool, str]]] = defaultdict(list)
     for task, status in tasks:
         for path in scripts(task):
-            for name, key, lines, at in bodies(path, old, used):
+            for name, key, lines, at in bodies(path, old, used, templates):
                 place = f"{task.id}/{path.relative_to(task.folder)}:{at}"
                 found[key].append((name, task.id, lines, task, is_open(task, status), place))
     homes: dict[str, set[str]] = defaultdict(set)

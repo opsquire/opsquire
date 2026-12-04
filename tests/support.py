@@ -200,6 +200,7 @@ class OpsTestCase(unittest.TestCase):
             "PATH": os.environ["PATH"] + ":" + str(Path.home() / ".local/bin"),
             "PYTHONPATH": str(ROOT / "src"),
             "XDG_CONFIG_HOME": str(self.tmp / "cfg"),
+            "CODEX_HOME": str(self.tmp / "codex"),
         }
         self.config = self.tmp / "cfg/opsquire/config.json"
         self.config.parent.mkdir(parents=True)
