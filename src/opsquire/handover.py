@@ -146,13 +146,17 @@ def held(task: Task, at: dt.datetime) -> dict[str, Any] | None:
     h = task.raw.get("hold")
     if not isinstance(h, dict) or not isinstance(h.get("at"), str):
         return None
-    handed = task.raw.get("handover")
-    if isinstance(handed, dict) and str(handed.get("at") or "") > h["at"]:
+    if handed_since(task, h["at"]):
         return None
     until = h.get("until")
     if isinstance(until, str) and until <= iso(at):
         return None
     return h
+
+
+def handed_since(task: Task, at: str) -> bool:
+    handed = task.raw.get("handover")
+    return isinstance(handed, dict) and str(handed.get("at") or "") > at
 
 
 def withdraw(task: Task) -> bool:

@@ -1,6 +1,6 @@
-"""Connect opsquire to the agent tools on this machine: install its skill for Claude Code, so agents in any folder
-follow the contract, and its Stop hook, so a session reads the runs it handed over and leaves no task it wrote
-unhanded; and make the home a local-only git repository (parallel asks work in its worktrees). Idempotent."""
+"""Connect opsquire to the agent tools on this machine: install its skill for Claude Code and Codex, so agents in any
+folder follow the contract, and Claude Code's Stop hook, so a session reads the runs it handed over and leaves no task
+it wrote unhanded; and make the home a local-only git repository (parallel asks work in its worktrees). Idempotent."""
 
 from __future__ import annotations
 
@@ -36,25 +36,33 @@ def claude_skill_files() -> list[Path]:
     return [d / "skills" / "opsquire" / "SKILL.md" for d in unique]
 
 
+def skill_files() -> list[tuple[str, Path]]:
+    """Each agent's skill file: every Claude Code config dir, and Codex's home ($CODEX_HOME, default ~/.codex) when
+    Codex is installed. Both read the same SKILL.md."""
+    codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    found = [("codex", codex / "skills" / "opsquire" / "SKILL.md")] if codex.is_dir() else []
+    return [("claude", f) for f in claude_skill_files()] + found
+
+
 def install_skill(dry: bool) -> list[str]:
-    """Install or update the opsquire skill in each Claude config dir; one line per dir."""
+    """Install or update the opsquire skill for each agent; one line per file."""
     want = SKILL_SRC.read_text().replace(COMMAND_PLACEHOLDER, own_command())
     lines = []
-    for dest in claude_skill_files():
+    for agent, dest in skill_files():
         if dest.is_file() and dest.read_text() == want:
-            lines.append(f"claude skill: unchanged ({dest})")
+            lines.append(f"{agent} skill: unchanged ({dest})")
             continue
         verb = "updated" if dest.exists() else "installed"
         if dry:
-            lines.append(f"claude skill: would be {verb} ({dest})")
+            lines.append(f"{agent} skill: would be {verb} ({dest})")
             continue
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             write_text(dest, want)
         except OSError as e:
-            lines.append(f"claude skill: NOT {verb} ({dest}): {e.strerror or e}")
+            lines.append(f"{agent} skill: NOT {verb} ({dest}): {e.strerror or e}")
             continue
-        lines.append(f"claude skill: {verb} ({dest})")
+        lines.append(f"{agent} skill: {verb} ({dest})")
     return lines
 
 

@@ -541,8 +541,8 @@ opsquire piece ls                                          open and parked piece
 
 ### The home is a local git repository
 
-`opsquire integrate` installs the `opsquire` skill into Claude Code's user skills, so agents in any folder or
-worktree load this contract when they need tooling, and makes the home a local-only git repository (it refuses one
+`opsquire integrate` installs the `opsquire` skill into Claude Code's user skills (and Codex's, when Codex is
+installed), so agents in any folder or worktree load this contract when they need tooling, and makes the home a local-only git repository (it refuses one
 with a remote). Opsquire commits in it by itself: when `opsquire lint` passes (the ready version), before every
 `opsquire run`, at the end of an ask, as a snapshot before a parallel ask or a chat piece, and when a piece lands. These commits
 use the operator's name and email (a placeholder when git has none) but are never signed (the repository cannot leave the machine, so a signature

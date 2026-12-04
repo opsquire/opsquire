@@ -22,6 +22,7 @@ from .creds import Redactor, Secrets
 from .lint import lint_task, save_lint
 from .model import (
     HELPERS_DIR,
+    NOT_STARTED,
     ORIGIN_UNATTENDED,
     SCHEMA,
     SCRIPT_FILE,
@@ -495,7 +496,7 @@ class Run:
 
     def stopped_before_script(self) -> int:
         self.event("interrupted", "stopped by the operator before the script started", level="warn")
-        self.last_error = "interrupted before the script started"
+        self.last_error = NOT_STARTED
         self.finish_targets("interrupted")
         self.write_record("interrupted", None)
         self.event("run_end", "status=interrupted")

@@ -102,7 +102,8 @@ export function renderSchedule(it) {
     act = el('div', { class: 'line', style: 'flex-direction:column;align-items:stretch;gap:6px' },
       el('button', { type: 'button', class: `runbtn k-apply apply ${armed ? 'armed' : 'locked'}`, title: armed ? 'click again within 5 s to apply' : 'scheduled from the pre-run: click to unlock, then confirm',
         onclick: () => { if (armed) { disarm(); startRun(id, 'apply'); } else arm(key); } }, armed ? 'Confirm apply' : [LOCK_SVG(), 'Scheduled']),
-      sc.changed_since_prerun.length ? btn('Pre-run again', () => startRun(id, 'dry'), 'sm', { title: 'dry-run the steps left with the files as they are now' }) : null);
+      sc.changed_since_prerun.length ? btn('Pre-run again', () => startRun(id, 'dry'), 'sm', { title: 'dry-run the steps left with the files as they are now' }) : null,
+      btn('Abandon...', abandonItem(id).run, 'sm', { title: abandonItem(id).title }));
   } else act = btn(sc.resume_at ? `Pre-run from step ${sc.resume_at}` : 'Pre-run', () => startRun(id, 'dry'), 'runbtn k-dry', { title: 'dry run of every step left: nothing changes' });
   return el('div', { class: `card sched k-${it.next}`, 'data-key': 'i:' + id },
     el('span', { class: 'linkgap', 'aria-hidden': 'true' }),

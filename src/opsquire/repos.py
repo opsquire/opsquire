@@ -8,6 +8,7 @@ Nothing is ever merged or deployed."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -230,11 +231,21 @@ def copy_state(copy: Path) -> dict[str, Any]:
 def changes(copy: Path) -> tuple[list[str], list[str]]:
     """(changed or added paths, deleted paths) of a copy against its base commit, by git blob hash."""
     base = base_blobs(copy_state(copy))
-    files = [f for f in walk(copy) if not ignored(f)]
+    files = [f for f in candidates(copy) if not ignored(f)]
     hashes = {f: blob_sha(copy / f) for f in files}
     changed = [f for f in files if base.get(f) != hashes[f]]
     deleted = sorted(f for f in base if not os.path.lexists(copy / f))
     return changed, deleted
+
+
+def candidates(copy: Path) -> list[str]:
+    """The files a commit of the copy may hold: what git tracks plus untracked files its ignore rules let in, so build
+    output such as a cargo target/ never reaches a PR. Copies exported before they were worktrees (2026-11-29) have no
+    git of their own, so every file of theirs counts."""
+    if not (copy / ".git").exists():
+        return walk(copy)
+    out = git(copy, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    return sorted({f for f in out.split("\0") if f and os.path.lexists(copy / f)})
 
 
 def walk(copy: Path) -> list[str]:
@@ -300,6 +311,7 @@ def open_pr(copy: Path, title: str, body: str, branch: str | None = None) -> dic
     if onto_base and base == repo.base:
         raise OpsquireError(f"refusing to commit straight onto {base}; open a PR from a new branch")
     head = branch_head(repo, branch)
+    created = False
     if onto_base:
         # The copy holds whole files from base_sha; if the branch moved since, pushing them would revert those
         # commits, so GitHub must refuse unless the head is still what this copy last saw.
@@ -316,6 +328,7 @@ def open_pr(copy: Path, title: str, body: str, branch: str | None = None) -> dic
             f"sha={state['base_sha']}",
         )
         head = state["base_sha"]
+        created = True
     elif not earlier and not explicit:
         raise OpsquireError(f"branch {branch} already exists on {repo.github}; pass --branch with a new name")
     pushed: dict[str, str] = state.get("pushed") or {}
@@ -346,10 +359,17 @@ def open_pr(copy: Path, title: str, body: str, branch: str | None = None) -> dic
             }
         },
     }
-    out = json.loads(gh("api", "graphql", "--input", "-", stdin=json.dumps(payload)))
-    oid = ((out.get("data") or {}).get("createCommitOnBranch") or {}).get("commit", {}).get("oid")
-    if not oid:
-        raise OpsquireError(f"GitHub refused the commit: {json.dumps(out.get('errors') or out)[:400]}")
+    try:
+        out = json.loads(gh("api", "graphql", "--input", "-", stdin=json.dumps(payload)))
+        oid = ((out.get("data") or {}).get("createCommitOnBranch") or {}).get("commit", {}).get("oid")
+        if not oid:
+            raise OpsquireError(f"GitHub refused the commit: {json.dumps(out.get('errors') or out)[:400]}")
+    except BaseException:
+        if created:
+            # The branch was made for this commit only; left behind it would block the next try under the same name.
+            with contextlib.suppress(OpsquireError):
+                gh("api", "-X", "DELETE", f"repos/{repo.github}/git/refs/heads/{branch}")
+        raise
     existing = gh("pr", "list", "--repo", repo.github, "--head", branch, "--state", "open", "--json", "url")
     urls = [p["url"] for p in json.loads(existing or "[]")]
     if urls or onto_base:
@@ -509,15 +529,16 @@ def scan_copy(copy: Path) -> CopyScan:
     if not isinstance(exported, (int, float)):
         exported = export_end(sorted(st.st_ctime for _, st in files))
     archive_mtime = Counter(int(st.st_mtime) for _, st in files).most_common(1)[0][0] if files else 0
+    try:
+        base = base_blobs(state)
+        keep = {f for f in candidates(copy) if not ignored(f)}
+    except OpsquireError:
+        return CopyScan(last, size, None)
     maybe = [
         f
         for f, st in files
-        if not ignored(f) and (st.st_ctime > exported - CTIME_SLACK_S or int(st.st_mtime) != archive_mtime)
+        if f in keep and (st.st_ctime > exported - CTIME_SLACK_S or int(st.st_mtime) != archive_mtime)
     ]
-    try:
-        base = base_blobs(state)
-    except OpsquireError:
-        return CopyScan(last, size, None)
     pushed: dict[str, str] = state.get("pushed") or {}
     unpushed = [
         f

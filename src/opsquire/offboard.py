@@ -40,7 +40,7 @@ from .model import (
     write_json,
 )
 from .query import runs_for, task_status, used_by
-from .state import is_settled, waiting_run
+from .state import failed_since_settled, is_settled, waiting_run
 
 DEFAULT_KEEP_DAYS = 7.0
 SWEEP_EVERY = dt.timedelta(days=1)
@@ -93,7 +93,10 @@ def stays_because(task: Task, runs: list[dict[str, Any]]) -> str | None:
         "outcome": outcome if not validate_outcome(outcome) else None,
         "changes_prod": task.raw.get("changes_prod") is True,
     }
-    if not is_settled(view):
+    last = runs[-1] if runs else None
+    if not is_settled(view, last):
+        if failed_since_settled(view, last):
+            return "its last run failed after it was done: run it again, or `opsquire close` it"
         if status == "done":
             return "its apply ran ok but nobody recorded how it ended: `opsquire close` it first"
         return f"it is not settled (status {status}): run it, or close it abandoned with `opsquire close`"

@@ -217,8 +217,9 @@ function renderInboxRow(it, nested, pos) {
     nested ? null : linkPick(it), tree, stepNo, modeTag(it.next), ...tierTags(it), taskLink(id), el('span', { class: 'purpose', title: it.purpose || '' }, it.purpose || el('span', { class: 'faint' }, 'no purpose')),
     argsTag(it.args), stepsNote, refused, aged, changed, changedNote, sharedNote, again, shared, handed, el('span', { class: 'who', title: it.author || '' }, it.author || ''), when(it.created), runButton(id, it.next));
   const staged = (it.stages || []).length > 0;
-  const label = nested ? 'Run this step alone' : staged ? (it.stage_at && it.stage_at !== it.stages[0] ? `Run from ${it.stage_at}` : 'Run all stages') : KIND_LABEL[it.next] || 'Run';
-  const notes = [changedNote, sharedNote, refused, aged, again, changed, shared].filter(Boolean);
+  const label = nested ? 'Run this step alone' : it.stopped ? 'Run again' : staged ? (it.stage_at && it.stage_at !== it.stages[0] ? `Run from ${it.stage_at}` : 'Run all stages') : KIND_LABEL[it.next] || 'Run';
+  const halted = it.stopped && !nested ? el('span', { class: 'warnnote', title: 'its last run was stopped before the script started' }, 'stopped before anything ran: run it again or abandon it') : null;
+  const notes = [halted, changedNote, sharedNote, refused, aged, again, changed, shared].filter(Boolean);
   return el('div', { class: `card k-${it.next}` + sub, 'data-key': 'i:' + id },
     nested ? null : linkPick(it),
     el('div', { class: 'card-main' },
@@ -227,7 +228,7 @@ function renderInboxRow(it, nested, pos) {
       el('div', { class: 'card-meta' }, modeTag(it.next), ...tierTags(it), areaTag(t || { id }), argsTag(it.args), stepsNote, handed),
       staged ? stageBar(it, t) : null,
       notes.length ? el('div', { class: 'card-notes' }, notes) : null),
-    el('div', { class: 'card-act' }, cardRun(it, label, nested || staged), nested ? null : abandonForm(id)));
+    el('div', { class: 'card-act' }, cardRun(it, label, nested), nested ? null : abandonForm(id)));
 }
 const KIND_LABEL = { read: 'Read', dry: 'Dry run', apply: 'Apply', verify: 'Verify' };
 /* what changed in the task's code since its last run: its agent's words, else which files */
@@ -245,11 +246,12 @@ function renderPreparingRow(p) {
   return listRow(t, 'p:' + p.task_id, { text: what, cls: 'faint' }, [p.author ? el('span', { class: 'who small' }, p.author) : null, when(p.edited)]);
 }
 /* one button for the next run; its menu holds the other way to run it (a dry run alone, or the dry run then the
-   apply, whichever the button does not; Settings picks) and Abandon */
+   apply, whichever the button does not; Settings picks; never for a staged task, whose button walks its stages) and
+   Abandon */
 function cardRun(it, label, plain) {
   const id = it.task_id, main = runButton(id, it.next, label, false);
   if (plain) return main;
-  const both = (it.next === 'dry' || (it.next === 'apply' && changing(id))) && it.changes_prod && !activeJobFor(id);
+  const both = !(it.stages || []).length && (it.next === 'dry' || (it.next === 'apply' && changing(id))) && it.changes_prod && !activeJobFor(id);
   const dryFirst = both && (readDryApply() || S.confirm === id + ':dryapply');
   const other = !both ? null : dryFirst
     ? { label: 'Dry run only', icons: modeIcons('dry'), title: 'the dry run alone: nothing changes', run: () => startRun(id, 'dry') }

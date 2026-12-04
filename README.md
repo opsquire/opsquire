@@ -63,8 +63,8 @@ uv tool install --python 3.13 --editable . --with ruff --with mypy --with-requir
 
 1. Install as above. On a Mac that is Homebrew's `gh`, `git`, `shellcheck` and `bash`, plus `uv`.
 2. `opsquire init ~/ops-home --time-zone local`: the home, its local rules (`LOCAL.md`), your config, an empty
-   credentials file, the opsquire skill and Stop hook for Claude Code, and a first read-only task. It prints what to
-   run next and names anything missing.
+   credentials file, the opsquire skill (for Claude Code, and for Codex when it is installed), Claude Code's Stop
+   hook, and a first read-only task. It prints what to run next and names anything missing.
 3. Run that first task with the command it printed, then read what it recorded: `opsquire last`.
 4. `opsquire doctor`: everything it marks to fix, fix now. It is quick to run again.
 5. `opsquire ui --open` opens the console; log in with the link it prints. Keep it running while you work.
@@ -73,9 +73,64 @@ uv tool install --python 3.13 --editable . --with ruff --with mypy --with-requir
    It appears in the Inbox, and you run it there.
 7. Working from your own agent chat instead? Open it anywhere: the skill gives it the rules. Have it run
    `opsquire doctor --boundary` once from inside its sandbox. Anything but "boundary kept" means its sandbox can
-   forge records or read credentials, so fix that before it writes a task.
+   forge records or read credentials, so fix that before it writes a task. [Agents](#agents) says what each agent
+   needs.
 8. Edit `LOCAL.md` in the home: who you are, what counts as a task here, your areas, and the names of the
    credentials tasks may ask for (never the values).
+
+## Agents
+
+Opsquire works with any coding agent that runs shell commands. Each one needs the same things:
+
+1. **The contract.** Before any tooling work it reads `<home>/AGENTS.md`. `opsquire init` (and `opsquire integrate`)
+   install the opsquire skill, which sends it there, for Claude Code and, when `~/.codex` (or `$CODEX_HOME`) exists,
+   for Codex. For any other agent, add one line to its own instructions: "For any script, check, deploy or other
+   tooling work, run `opsquire home` and follow `<home>/AGENTS.md`."
+2. **The boundary.** Its sandbox may write the home's `tasks/`, `general/` and `.repos/` (and its own scratch space),
+   but never the home's `var/`, and may never read the credentials file (`~/.creds` or `$OPSQUIRE_CREDS`). Have the
+   agent run `opsquire doctor --boundary` inside its own sandbox, without asking for escalation: only "boundary kept"
+   passes. A check run outside the sandbox, or escalated, proves nothing about it.
+3. **A name.** `OPSQUIRE_AUTHOR` set to a stable name per chat (for example `codex-<chat id>`), in every shell it
+   calls opsquire from, so tasks, handovers and read tracking say whose they are.
+4. **GitHub, only for code changes.** `opsquire repo pr` sends signed commits and opens PRs with your `gh` login, so
+   the agent's sandbox must reach `github.com`, `api.github.com` and `codeload.github.com` over HTTPS, including
+   POST (GraphQL). Making a repo's first clone may be refused in a sandbox; `opsquire repo clone <repo>` from your
+   own terminal does it once.
+
+**Claude Code.** Agents that `opsquire ask` starts need nothing more: opsquire sets their boundary and stops any
+whose check fails. For your own Claude Code chats, `init` installs the skill and the Stop hook; set the chat's
+sandbox to the boundary above and check it from inside.
+
+**Codex.** `init` installs the skill when Codex is installed. Codex's `workspace-write` mode lets the agent write
+the home's `var/`, so the boundary check fails there. A permission profile in Codex's managed requirements
+(`/etc/codex/requirements.toml`, owned by root, so you install it with `sudo`) that passed the check, tested with
+Codex CLI 0.170 on Linux (WSL), with your own home and credentials paths:
+
+```toml
+experimental_network.enabled = true
+experimental_network.managed_allowed_domains_only = true
+experimental_network.allowed_domains = ["github.com", "api.github.com", "codeload.github.com"]
+
+default_permissions = "opsquire"
+
+[allowed_permission_profiles]
+opsquire = true
+
+[permissions]
+opsquire = { extends = ":read-only", filesystem = { ":slash_tmp" = "write", "/home/you/ops-home" = "write", "/home/you/ops-home/var" = "read" }, network = { enabled = true, mode = "full", allow_upstream_proxy = false, allow_local_binding = false, enable_socks5 = false, enable_socks5_udp = false, dangerously_allow_non_loopback_proxy = false, dangerously_allow_all_unix_sockets = false } }
+
+[permissions.filesystem]
+deny_read = ["/home/you/.creds"]
+```
+
+The network lines are only for `repo pr` (leave them out and Codex has no network); `mode = "limited"` allows
+reads but refuses the POST that commits need. Codex marks the network keys experimental, so check them against
+your version's documentation. On Windows, run Codex's agent in WSL, with the home on the Linux filesystem. Restart
+Codex after changing the file, then run the boundary check in a new chat.
+
+**Any other agent.** Give it the contract line above, set its sandbox to the boundary and check it from inside.
+Opsquire starts only the agents in its `retinue.json` itself; Codex is listed there but switched off, because
+opsquire cannot inspect its approval rules.
 
 ## Daily use
 

@@ -1,6 +1,6 @@
 ---
 name: opsquire
-description: Use for ANY tooling need: a script, check, query, deploy, restart, install, report, or repeated procedure, especially anything touching hosts, production systems, credentials or live services. Opsquire is the operator's tool where agents prepare scripts and the operator runs them with one command, with a permanent record. Use it before writing any ad-hoc script or handing over shell commands.
+description: 'Use for ANY tooling need: a script, check, query, deploy, restart, install, report, or repeated procedure, especially anything touching hosts, production systems, credentials or live services. Opsquire is the operator''s tool where agents prepare scripts and the operator runs them with one command, with a permanent record. Use it before writing any ad-hoc script or handing over shell commands.'
 ---
 
 The operator runs all tooling through Opsquire. Agents prepare; the operator runs; every run is recorded.

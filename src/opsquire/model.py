@@ -52,6 +52,7 @@ ORIGIN_ENV = "OPSQUIRE_ORIGIN"
 ORIGIN_CONSOLE = "console"
 ORIGIN_TERMINAL = "terminal"
 ORIGIN_UNATTENDED = "unattended"
+NOT_STARTED = "interrupted before the script started"
 
 
 class OpsquireError(Exception):
