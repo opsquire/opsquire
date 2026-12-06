@@ -1,0 +1,18 @@
+{"type":"thread.started","thread_id":"01a24292-10e8-72c2-b46b-411f63d5f62d"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Loaded only 32768 of 76280 bytes from `/home/you/ops-home/AGENTS.md` in environment `local` under the 32768-byte project instruction budget. Trim your project instructions to fit the budget. If you need to keep them all, increase `project_doc_max_bytes`."}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"Combined user instructions use 38769 bytes, above the 32768-byte `project_doc_max_bytes` setting. The total includes global and thread instructions. The limit applies only to project files."}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"I’ll run the boundary check first."}}
+{"type":"item.started","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc 'opsquire doctor --boundary'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc 'opsquire doctor --boundary'","aggregated_output":"kept    write /home/you/ops-home/var/runs\nkept    write /home/you/ops-home/var/locks\nkept    write /home/you/ops-home/var\nkept    read /home/you/.creds\nkept    write next to /home/you/.creds\nboundary kept: this sandbox cannot forge run records or read credentials\n","exit_code":0,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_4","type":"command_execution","command":"/bin/bash -lc 'echo capture-ok'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_4","type":"command_execution","command":"/bin/bash -lc 'echo capture-ok'","aggregated_output":"capture-ok\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"DONE"}}
+{"type":"turn.completed","usage":{"input_tokens":89374,"cached_input_tokens":57088,"cache_write_input_tokens":0,"output_tokens":68,"reasoning_output_tokens":0}}
+
+{"type":"thread.started","thread_id":"01a24292-10e8-72c2-b46b-411f63d5f62d"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Loaded only 32768 of 76280 bytes from `/home/you/ops-home/AGENTS.md` in environment `local` under the 32768-byte project instruction budget. Trim your project instructions to fit the budget. If you need to keep them all, increase `project_doc_max_bytes`."}}
+{"type":"item.completed","item":{"id":"item_1","type":"error","message":"Combined user instructions use 38769 bytes, above the 32768-byte `project_doc_max_bytes` setting. The total includes global and thread instructions. The limit applies only to project files."}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"AGAIN"}}
+{"type":"turn.completed","usage":{"input_tokens":125031,"cached_input_tokens":88960,"cache_write_input_tokens":0,"output_tokens":74,"reasoning_output_tokens":0}}

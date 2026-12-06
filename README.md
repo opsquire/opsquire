@@ -128,9 +128,33 @@ reads but refuses the POST that commits need. Codex marks the network keys exper
 your version's documentation. On Windows, run Codex's agent in WSL, with the home on the Linux filesystem. Restart
 Codex after changing the file, then run the boundary check in a new chat.
 
+Codex reads at most 32 KiB of a folder's instructions by default, less than the contract, so a Codex chat in the
+home sees only part of it. Raise the limit in `~/.codex/config.toml` (asks that opsquire starts raise it themselves):
+
+```toml
+project_doc_max_bytes = 262144
+```
+
+**Codex for `opsquire ask` and the console.** The bundled retinue has a `codex` entry, switched off. Once the
+profile above keeps the boundary, turn it on in the home's `retinue.json` (laid over the bundled one, so it names
+only what changes):
+
+```json
+{"agents": {"codex": {"enabled": true}}}
+```
+
+Then `opsquire ask --agent codex "..."` uses it, and the console's ask box offers it; `"default": "codex"` makes it
+the default. Every Codex ask runs `opsquire doctor --boundary` first, and opsquire stops it before it changes
+anything if it does anything else first or the check fails, so a machine without the profile cannot run one. It runs
+`codex exec --json` with no sandbox flag (the managed profile is the sandbox) and `approval_policy="never"`, so a
+command outside the sandbox fails rather than asks; the console's tool approvals and Settings do not reach it.
+Opsquire follows its thread across turns, shows its commands as progress, and records its tokens. Codex reports no
+cost, so its asks show none and `--strict-budget` refuses it. Add tiers with
+`{"agents": {"codex": {"models": {"default": {"id": "<model>", "label": "<name>"}}}}}`; without them it runs on
+the model in Codex's own config.
+
 **Any other agent.** Give it the contract line above, set its sandbox to the boundary and check it from inside.
-Opsquire starts only the agents in its `retinue.json` itself; Codex is listed there but switched off, because
-opsquire cannot inspect its approval rules.
+Opsquire starts only the agents in its `retinue.json` itself.
 
 ## Daily use
 

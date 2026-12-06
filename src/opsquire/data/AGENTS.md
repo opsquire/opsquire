@@ -13,10 +13,11 @@ runs it in their own terminal with one command. The runner records everything; t
 reads the record and continues.
 
 Agents write `tasks/`, `general/` and `threads/`. Only opsquire, run by the operator, writes `var/` (run records,
-locks, asks, the ledger); it is write-denied to agents, so a run record is always real. For the Claude Code agents
-`opsquire ask` starts (the packaged retinue), opsquire sets that denial and keeps the credentials file unreadable
-itself, and each one must run `opsquire doctor --boundary` as its first step: an agent that does anything else first,
-or whose check says EXPOSED, is stopped before it changes anything. Any other agent (a chat's, say) keeps the
+locks, asks, the ledger); it is write-denied to agents, so a run record is always real. Every agent
+`opsquire ask` starts must run `opsquire doctor --boundary` as its first step: an agent that does anything else first,
+or whose check says EXPOSED, is stopped before it changes anything. For Claude Code (the packaged default) opsquire
+sets that denial and keeps the credentials file unreadable itself; Codex keeps them with its managed permission
+profile (README, Agents). Any other agent (a chat's, say) keeps the
 boundary with its own sandbox: once per new setup run `opsquire doctor --boundary` from inside it and tell the
 operator if it says EXPOSED. Opsquire's own git commands in the home run with hooks off and refuse a repository
 whose config or attributes could run a command.
@@ -552,16 +553,19 @@ and picked up by the next one.
 ### Adding an agent tool (the retinue)
 
 Agents are configured in `retinue.json`, not code. An entry has `enabled`, `argv` (placeholders
-`{prompt}`, `{system}`, `{home}`, `{main_home}`, `{creds}`, `{var}`, and `{allowed_tools*}` which expands the
-`allowed_tools` list), optional `resume_argv` (placeholder `{session}`), optional `budget_argv` (placeholder
+`{prompt}`, `{system}`, `{home}`, `{main_home}`, `{creds}`, `{var}`, `{allowed_tools*}` which expands the
+`allowed_tools` list, and `{resume*}` which places `resume_argv` there instead of at the end), optional
+`resume_argv` (placeholder `{session}`), optional `budget_argv` (placeholder
 `{budget}`, used by `--strict-budget`), optional `model_argv` (placeholder `{model}`) with `models` (`quick`,
 `default`, `deep`, each `{"id", "label"}`) and `piece_tier` (the tier split pieces run on), optional `billing.key_env`
 (the API key's variable: set means API-key billing, unset a plan), optional `session_env` (the variable that holds
 the agent's session id in its shells: with `OPSQUIRE_AUTHOR` unset, the author is `<agent> <session id>`), optional `tools` (the approval server's
 arguments), and `output`: `claude-stream-json` (live tool
-progress, session id, cost, tokens) or `text` (whole stdout is the answer). New output formats are one parser
-function in `opsquire/ask.py`. Optional `limit_re` recognises the agent's own words for a reached usage limit in a
-failed turn, with an `at` group for the wall-clock reset time and a `tz` group for its zone: the ask ends `limited`
+progress, session id, cost, tokens), `codex-json` (`codex exec --json`: live commands, thread id, tokens, no cost) or
+`text` (whole stdout is the answer). Both JSON formats hold the agent to the boundary check as its first step. New
+output formats are one parser function in `opsquire/ask.py`. Optional `limit_re` recognises the agent's own words for
+a reached usage limit in a failed turn, with an `at` group for the wall-clock reset time and a `tz` group for its
+zone (else `limit_tz`, where `local` is this machine's): the ask ends `limited`
 with `resets_at`, and the console holds and later continues it instead of counting it failed. Only enable an agent whose own sandbox keeps it away from what the
 local rules protect; otherwise set `"enabled": false` with a `reason`.
 

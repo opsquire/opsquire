@@ -6,6 +6,8 @@ import functools
 import json
 import os
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -171,11 +173,11 @@ class AskResult:
 
 
 def reset_time(clock: str, zone: str, at: dt.datetime) -> dt.datetime | None:
-    """The next moment a wall clock in `zone` reads `clock` ("2pm", "2:30 pm", "14:00") after `at`; None when either
-    cannot be read."""
+    """The next moment a wall clock in `zone` ("local" is this machine's) reads `clock` ("2pm", "2:30 pm", "14:00")
+    after `at`; None when either cannot be read."""
     m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*([ap]m)?", clock.strip().lower())
     try:
-        tz = ZoneInfo(zone.strip()) if zone.strip() else dt.UTC
+        tz = at.astimezone().tzinfo if zone.strip() == "local" else ZoneInfo(zone.strip()) if zone.strip() else dt.UTC
     except (ZoneInfoNotFoundError, ValueError):
         return None
     if not m:
@@ -196,13 +198,15 @@ def reset_time(clock: str, zone: str, at: dt.datetime) -> dt.datetime | None:
 
 def usage_limit(agent: dict[str, Any], text: str, at: dt.datetime) -> tuple[bool, str | None]:
     """Whether a failed agent says its usage limit was reached, by the `limit_re` of its retinue entry, and when the
-    limit resets (its `at` group, a wall clock, in its `tz` group's zone); opsquire itself knows no provider's words."""
+    limit resets (its `at` group, a wall clock, in its `tz` group's zone, else the entry's `limit_tz`); opsquire itself
+    knows no provider's words."""
     pattern = str(agent.get("limit_re") or "")
     m = re.search(pattern, text, re.I) if pattern else None
     if not m:
         return False, None
     found = m.groupdict()
-    when = reset_time(found["at"], found.get("tz") or "", at) if found.get("at") else None
+    zone = found.get("tz") or str(agent.get("limit_tz") or "")
+    when = reset_time(found["at"], zone, at) if found.get("at") else None
     return True, iso(when) if when else None
 
 
@@ -312,16 +316,19 @@ def build_argv(
             s = s.replace("{" + k + "}", v)
         return s
 
+    if session and not agent.get("resume_argv"):
+        raise OpsquireError("this agent cannot resume a conversation")
+    resume = [fill(i).replace("{session}", session) for i in agent["resume_argv"]] if session else []
     argv: list[str] = []
     for item in agent["argv"]:
         if item == "{allowed_tools*}":
             argv += [fill(t) for t in agent.get("allowed_tools", [])]
+        elif item == "{resume*}":
+            argv += resume
+            resume = []
         else:
             argv.append(fill(item))
-    if session:
-        if not agent.get("resume_argv"):
-            raise OpsquireError("this agent cannot resume a conversation")
-        argv += [fill(i).replace("{session}", session) for i in agent["resume_argv"]]
+    argv += resume
     if cap is not None:
         if not agent.get("budget_argv"):
             raise OpsquireError("this agent cannot enforce a budget; drop --strict-budget")
@@ -353,13 +360,27 @@ def stream_usage(ev: dict[str, Any]) -> dict[str, int]:
     return out
 
 
+def agent_path() -> str:
+    """An ask's agents' PATH: this opsquire's folder first."""
+    return os.pathsep.join([os.path.dirname(os.path.abspath(sys.argv[0])), os.environ.get("PATH", "")])
+
+
+def own_cli() -> str:
+    """The opsquire command an ask's agents find first on their PATH, symlinks resolved."""
+    found = shutil.which("opsquire", path=agent_path())
+    return os.path.realpath(found) if found else ""
+
+
 def boundary_call(command: str) -> bool:
-    """The boundary check, alone or after the exports, assignments and cd a piece's brief puts before commands."""
+    """The boundary check, alone or after the exports, assignments and cd a piece's brief puts before commands; by
+    name, or by the full path of this same opsquire."""
     parts = [p.strip() for p in re.split(r"&&|;|\n", command) if p.strip()]
     if not parts:
         return False
-    last = re.sub(r"^(?:[A-Z_][A-Z0-9_]*=\S+\s+)+", "", parts[-1])
-    return last == BOUNDARY_CMD and all(re.match(r"(export\s|cd\s|[A-Z_][A-Z0-9_]*=)", p) for p in parts[:-1])
+    prog, _, args = re.sub(r"^(?:[A-Z_][A-Z0-9_]*=\S+\s+)+", "", parts[-1]).partition(" ")
+    ours = prog == "opsquire" or ("/" in prog and os.path.realpath(prog) == (own_cli() or None))
+    setup = all(re.match(r"(export\s|cd\s|[A-Z_][A-Z0-9_]*=)", p) for p in parts[:-1])
+    return ours and setup and args == BOUNDARY_CMD.partition(" ")[2]
 
 
 def result_text(block: dict[str, Any]) -> str:
@@ -409,6 +430,79 @@ def parse_claude_stream(stream: IO[str], progress: Callable[[str], None], res: A
                 res.exit_code = 1
 
 
+def shell_command(command: str) -> str:
+    """The script a Codex command item runs: its `bash -lc '<script>'` wrapper taken off."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return command
+    shells = ("bash", "sh", "zsh")
+    wrapped = len(words) == 3 and words[1] in ("-lc", "-c") and words[0].rsplit("/", 1)[-1] in shells
+    return words[2] if wrapped else command
+
+
+def codex_usage(raw: dict[str, Any]) -> dict[str, int]:
+    """The tokens a Codex `turn.completed` reports, in opsquire's names (its input count includes the cached part)."""
+    got = {k: v for k, v in raw.items() if isinstance(v, int)}
+    out = {"cache_read": got.get("cached_input_tokens", 0), "output": got.get("output_tokens", 0)}
+    out["input"] = got.get("input_tokens", 0) - out["cache_read"]
+    return {k: v for k, v in out.items() if v}
+
+
+CODEX_QUIET = ("agent_message", "reasoning", "error", "todo_list")
+
+
+def parse_codex_json(stream: IO[str], progress: Callable[[str], None], res: AskResult) -> None:
+    """`codex exec --json`: the thread is the session, the last agent message the answer, and with `check_boundary`
+    the first thing the agent does must be the boundary check, whose output (Codex's, not the agent's words) must
+    say the boundary is kept; otherwise `boundary` says why and parsing stops at once."""
+    check_id, said = "", ""
+    calls, done, seen = 0, False, set[str]()
+    for line in _lines(stream):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind, raw = ev.get("type"), ev.get("item")
+        item: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        new_item = str(item.get("id")) not in seen
+        if kind == "thread.started" and ev.get("thread_id"):
+            res.session = str(ev["thread_id"])
+        elif kind in ("item.started", "item.completed") and item.get("type") not in CODEX_QUIET and new_item:
+            seen.add(str(item.get("id")))
+            command = shell_command(str(item.get("command") or ""))
+            detail = command or str(item.get("type"))
+            calls += 1
+            progress(f"{'Bash' if command else item.get('type')}: {detail[:110]}")
+            if res.check_boundary and not check_id and not res.boundary:
+                if not boundary_call(command):
+                    res.boundary = f"its first step was {detail[:80]}"
+                    return
+                check_id = str(item.get("id") or "")
+        elif kind == "item.completed" and item.get("type") == "agent_message":
+            res.text = str(item.get("text") or "")
+        elif kind == "turn.completed":
+            usage = ev.get("usage")
+            res.usage = {**codex_usage(usage if isinstance(usage, dict) else {}), **({"calls": calls} if calls else {})}
+            done = True
+        elif kind == "error":
+            said = str(ev.get("message") or said)
+        elif kind == "turn.failed":
+            err = ev.get("error")
+            said = str(err.get("message") if isinstance(err, dict) else "") or said
+            res.exit_code = 1
+        if kind == "item.completed" and check_id and item.get("id") == check_id and not res.boundary:
+            out = str(item.get("aggregated_output") or "")
+            if "boundary kept:" not in out:
+                res.boundary = "its sandbox does not keep the boundary:\n" + out.strip()
+                return
+            res.boundary = "kept"
+    if not done:
+        res.text = said or res.text
+
+
 def parse_text(stream: IO[str], progress: Callable[[str], None], res: AskResult) -> None:
     for line in _lines(stream):
         res.text += line
@@ -416,6 +510,7 @@ def parse_text(stream: IO[str], progress: Callable[[str], None], res: AskResult)
 
 PARSERS: dict[str, Callable[[IO[str], Callable[[str], None], AskResult], None]] = {
     "claude-stream-json": parse_claude_stream,
+    "codex-json": parse_codex_json,
     "text": parse_text,
 }
 
@@ -453,6 +548,10 @@ def say(msg: str) -> None:
 
 
 class BudgetSpent(OpsquireError):
+    pass
+
+
+class BoundaryStopped(OpsquireError):
     pass
 
 
@@ -535,7 +634,7 @@ class Conversation:
         argv += approve.argv(self.agent.get("tools") or {}, self.name)
         resuming = f" (resuming {self.session})" if self.session else ""
         say(f"opsquire ask via {self.name}{' ' + self.label if self.label else ''}{resuming} ...")
-        res = AskResult(check_boundary=self.boundary_check and not self.checked and parser is parse_claude_stream)
+        res = AskResult(check_boundary=self.boundary_check and not self.checked and parser is not parse_text)
         try:
             proc = subprocess.Popen(
                 argv, cwd=self.home, env=self.env, stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL
@@ -568,7 +667,7 @@ class Conversation:
         budget.add(res.cost_usd)
         if res.check_boundary and res.boundary != "kept" and (res.boundary or not res.exit_code):
             why = res.boundary or f"it never ran `{BOUNDARY_CMD}`"
-            raise OpsquireError(f"stopped the agent before it changed anything: {why}")
+            raise BoundaryStopped(f"stopped the agent before it changed anything: {why}")
         self.checked = self.checked or res.boundary == "kept"
         res.actions = ACTION_RE.findall(res.text)
         return res
@@ -624,7 +723,7 @@ def agent_env(name: str, ask_id: str, extra: dict[str, str] | None = None) -> di
         **os.environ,
         "OPSQUIRE_AUTHOR": f"opsquire-ask/{name} {ask_id}",
         "OPSQUIRE_ASK_ID": ask_id,
-        "PATH": os.pathsep.join([os.path.dirname(os.path.abspath(sys.argv[0])), os.environ.get("PATH", "")]),
+        "PATH": agent_path(),
         **(extra or {}),
     }
 
@@ -772,12 +871,15 @@ def ask(
     conv = Conversation(name, agent, str(home), system_prompt(str(home), grill, can_split), env)
     conv.model = model_for(model, agent)
     conv.session = session
+    stopped: BoundaryStopped | None = None
     try:
         turn = converse(conv, sent, grill, tty_answer, budget, res.rounds, allow_split=can_split)
     except KeyboardInterrupt:
         turn = AskResult(interrupted=True, exit_code=130)
     except BudgetSpent as e:
         turn = AskResult(waiting=f"{e}; continue with --resume and a new --budget")
+    except BoundaryStopped as e:
+        stopped, turn = e, AskResult(text=str(e), exit_code=2)
     res.text, res.exit_code, res.actions = turn.text, turn.exit_code, turn.actions
     res.waiting, res.interrupted, res.split = turn.waiting, turn.interrupted, turn.split
     if res.exit_code and not res.interrupted:
@@ -808,7 +910,8 @@ def ask(
         handover.record_run_lines(res.actions, prompt, f"ask {res.ask_id}")
     spent = {"cost_usd": res.cost_usd, "billing": billing(agent), "model": conv.model, "agent": name}
     spent |= {"usage": res.usage} if res.usage else {}
-    Chat.add("agent", res.text.strip(), actions=[{"kind": k, "text": t} for k, t in res.actions], **spent)
+    if not stopped:
+        Chat.add("agent", res.text.strip(), actions=[{"kind": k, "text": t} for k, t in res.actions], **spent)
     Chat.add("end", status, waiting=res.waiting or "", **({"resets_at": res.resets_at} if res.limited else {}))
     save_record(
         {
@@ -831,4 +934,6 @@ def ask(
             "text": res.text,
         }
     )
+    if stopped:
+        raise stopped
     return res

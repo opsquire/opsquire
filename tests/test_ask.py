@@ -18,6 +18,8 @@ from unittest import mock
 
 from support import CLI, ROOT, OpsTestCase, free_port, run_in_pty
 
+THREAD = "01a24292-10e8-72c2-b46b-411f63d5f62d"
+
 
 class AskTest(OpsTestCase):
     def test_ask_records_actions_and_resumes_by_task(self) -> None:
@@ -70,18 +72,40 @@ class AskTest(OpsTestCase):
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn(f"stopped the agent before it changed anything: {why}", r.stderr)
             self.assertEqual(list(self.home.glob("tasks/*/*")), [], check)
+        recs = [json.loads(p.read_text()) for p in sorted((self.home / "var/asks").glob("*.json"))]
+        self.assertEqual([(r["status"], r["exit_code"]) for r in recs], [("failed", 2)] * 3, "each stop is recorded")
+        self.assertIn("its first step was Read AGENTS.md", recs[0]["text"])
+        chat = (self.home / "var/asks" / f"{recs[0]['ask_id']}.chat.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(chat[-1])["text"], "failed")
 
     def test_the_boundary_check_may_follow_a_piece_briefs_exports(self) -> None:
         from opsquire.ask import boundary_call
 
-        for ok in (
-            "opsquire doctor --boundary",
-            "export OPSQUIRE_HOME=/w OPSQUIRE_VAR=/v && opsquire doctor --boundary",
-            "cd /w; OPSQUIRE_HOME=/w opsquire doctor --boundary",
-        ):
-            self.assertTrue(boundary_call(ok), ok)
-        for bad in ("echo boundary kept", "opsquire doctor --boundary; rm -rf x", "true && opsquire doctor --boundary"):
-            self.assertFalse(boundary_call(bad), bad)
+        tool, link, other = self.tmp / "tool/opsquire", self.tmp / "bin/opsquire", self.tmp / "other/opsquire"
+        for path in (tool, other):
+            path.parent.mkdir()
+            path.write_text("#!/bin/sh\n")
+            path.chmod(0o755)
+        link.parent.mkdir()
+        link.symlink_to(tool)
+        only_link = {"PATH": str(link.parent)}
+        with mock.patch("sys.argv", [str(self.tmp / "none/cli")]), mock.patch.dict(os.environ, only_link):
+            for ok in (
+                "opsquire doctor --boundary",
+                "export OPSQUIRE_HOME=/w OPSQUIRE_VAR=/v && opsquire doctor --boundary",
+                "cd /w; OPSQUIRE_HOME=/w opsquire doctor --boundary",
+                f"OPSQUIRE_AUTHOR=codex-7ce4 {link} doctor --boundary",
+                f"{tool} doctor --boundary",
+            ):
+                self.assertTrue(boundary_call(ok), ok)
+            for bad in (
+                "echo boundary kept",
+                "opsquire doctor --boundary; rm -rf x",
+                "true && opsquire doctor --boundary",
+                f"{other} doctor --boundary",
+                "opsquire doctor --boundary --json",
+            ):
+                self.assertFalse(boundary_call(bad), bad)
 
     def test_ask_interrupt_then_resume(self) -> None:
         self.agents_file()
@@ -420,6 +444,98 @@ class AskTest(OpsTestCase):
         ]
         self.assertEqual(next(c for c in chat if c["kind"] == "agent")["usage"], want)
 
+    def test_codex_events_give_the_session_the_answer_the_boundary_and_the_tokens(self) -> None:
+        from opsquire.ask import AskResult, parse_codex_json
+
+        first, again = (Path(__file__).parent / "codex_exec.jsonl").read_text().split("\n\n")
+        res, steps = AskResult(check_boundary=True), list[str]()
+        parse_codex_json(io.StringIO(first), steps.append, res)
+        self.assertEqual((res.session, res.text, res.boundary, res.exit_code), (THREAD, "DONE", "kept", 0))
+        self.assertEqual(steps, ["Bash: opsquire doctor --boundary", "Bash: echo capture-ok"])
+        self.assertEqual(res.usage, {"input": 32286, "cache_read": 57088, "output": 68, "calls": 2})
+        res = AskResult()
+        parse_codex_json(io.StringIO(again), steps.append, res)
+        tokens = {"input": 36071, "cache_read": 88960, "output": 74}
+        self.assertEqual((res.session, res.text, res.usage), (THREAD, "AGAIN", tokens))
+        edit = '{"type":"item.completed","item":{"id":"item_2","type":"file_change","changes":[]}}\n'
+        res = AskResult(check_boundary=True)
+        parse_codex_json(io.StringIO(first.replace('{"type":"turn.started"}\n', edit)), steps.append, res)
+        self.assertEqual(res.boundary, "its first step was file_change", "an edit Codex reports only when done counts")
+        res = AskResult(check_boundary=True)
+        done_only = "\n".join(ln for ln in first.splitlines() if "item.started" not in ln)
+        parse_codex_json(io.StringIO(done_only), steps.append, res)
+        self.assertEqual(res.boundary, "kept", "a check reported only when done still counts")
+        res = AskResult()
+        parse_codex_json(io.StringIO('{"type":"error","message":"Reconnecting... 1/5"}\n' + again), steps.append, res)
+        self.assertEqual((res.text, res.exit_code), ("AGAIN", 0), "a notice the turn recovers from is no failure")
+
+    def codex(self, **override: Any) -> None:
+        fake = str(Path(__file__).parent / "fake_codex.py")
+        argv = [sys.executable, fake, "exec", "--json", "{resume*}", "{system}\n\n{prompt}"]
+        self.agents_file(argv=argv, output="codex-json", resume_argv=["resume", "{session}"], **override)
+        self.env["FAKE_LOG"] = str(self.tmp / "codex.log")
+
+    def test_an_ask_through_codex_checks_the_boundary_first_records_its_thread_and_resumes_it(self) -> None:
+        self.codex()
+        r = self.cli("ask", "--no-grill", "--no-split", "restart", "web1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("RUN: opsquire run x-task", r.stdout)
+        self.assertIn("Bash: opsquire find web1 restart", r.stderr)
+        rec = json.loads(next((self.home / "var/asks").glob("*.json")).read_text())
+        self.assertEqual(rec["session"], THREAD)
+        self.assertEqual(rec["usage"], {"input": 200, "cache_read": 1000, "output": 30, "calls": 2})
+        self.assertEqual(self.cli("ask", "--resume", rec["ask_id"], "again").returncode, 0)
+        calls = [json.loads(line) for line in (self.tmp / "codex.log").read_text().splitlines()]
+        self.assertEqual(calls[0]["argv"][:2], ["exec", "--json"])
+        self.assertEqual(calls[1]["argv"][:4], ["exec", "--json", "resume", THREAD], "the thread precedes the prompt")
+        self.assertTrue(calls[1]["argv"][4].endswith("again"))
+        self.assertTrue(calls[0]["author"].startswith("opsquire-ask/fake "))
+        for check, why in {
+            "skip": "its first step was cat AGENTS.md",
+            "exposed": "its sandbox does not keep the boundary:\nEXPOSED read /creds",
+        }.items():
+            self.env["FAKE_BOUNDARY"] = check
+            r = self.cli("ask", "--no-grill", "--no-split", "build", "it")
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(f"stopped the agent before it changed anything: {why}", r.stderr)
+
+    def test_a_codex_ask_that_reaches_its_usage_limit_ends_limited_at_the_local_reset(self) -> None:
+        from opsquire.ask import usage_limit
+        from opsquire.model import DATA_DIR
+
+        codex = json.loads((DATA_DIR / "retinue.json").read_text())["agents"]["codex"]
+        said = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at 3:05 PM."
+        at = dt.datetime(2026, 12, 4, 12, 0, tzinfo=dt.UTC)
+        with mock.patch.dict(os.environ, {"TZ": "America/New_York"}):
+            time.tzset()
+            try:
+                self.assertEqual(usage_limit(codex, said, at), (True, "2026-12-04T20:05:00.000Z"))
+            finally:
+                os.environ.pop("TZ", None)
+                time.tzset()
+        self.assertEqual(usage_limit(codex, "You've hit your usage limit.", at), (True, None))
+        self.codex(limit_re=codex["limit_re"], limit_tz="local")
+        self.env.update(FAKE_ERROR=said, TZ="UTC")
+        r = self.cli("ask", "--no-grill", "--no-split", "hello")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        rec = json.loads(next((self.home / "var/asks").glob("*.json")).read_text())
+        self.assertEqual(rec["status"], "limited")
+        self.assertRegex(rec["resets_at"], r"T15:05:00\.000Z$")
+
+    def test_the_packaged_codex_entry_leaves_its_sandbox_to_codex_and_starts_switched_off(self) -> None:
+        from opsquire.ask import build_argv
+        from opsquire.model import DATA_DIR
+
+        codex = json.loads((DATA_DIR / "retinue.json").read_text())["agents"]["codex"]
+        values = {"prompt": "p", "system": "s", "home": "/h", "main_home": "/h", "creds": "/u/.creds", "var": "/h/var"}
+        fresh, resumed = build_argv(codex, values, None, None), build_argv(codex, values, "t1", None, "m1")
+        self.assertFalse(codex["enabled"])
+        self.assertEqual(codex["output"], "codex-json")
+        self.assertNotIn("-s", fresh, "the managed permission profile is the sandbox; a flag would override it")
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", fresh)
+        self.assertEqual(fresh[-1], "s\n\np")
+        self.assertEqual(resumed[-5:], ["resume", "t1", "s\n\np", "-m", "m1"])
+
     def test_the_bundled_agent_is_denied_the_credentials_file_and_var_whatever_its_config_dir(self) -> None:
         from opsquire.ask import build_argv
         from opsquire.model import DATA_DIR
@@ -741,6 +857,51 @@ class AskTest(OpsTestCase):
             f"the agent failed (exit 1); once what it says above is fixed, run opsquire ask --resume {ask_id}", r.stderr
         )
         self.assertNotIn("follow up:", r.stderr)
+
+    def test_console_launches_the_selected_codex_agent_and_model(self) -> None:
+        self.agents_file()
+        config = Path(self.env["OPSQUIRE_RETINUE"])
+        retinue = json.loads(config.read_text())
+        retinue["agents"]["codex"] = {
+            "enabled": True,
+            "argv": [sys.executable, str(Path(__file__).with_name("fake_codex.py")), "exec", "--json", "{prompt}"],
+            "output": "codex-json",
+            "model_argv": ["-m", "{model}"],
+            "models": {"quick": {"id": "test-model", "label": "Test model"}},
+        }
+        config.write_text(json.dumps(retinue))
+        port = free_port()
+        proc = self.ui_process(port)
+        try:
+            self.assertIn("opsquire ui", proc.stdout.readline() if proc.stdout else "")
+            conn = self.http(port, 10)
+            conn.request("GET", "/api/state")
+            state = json.loads(conn.getresponse().read())
+            self.assertIn("codex", [agent["name"] for agent in state["retinue"]])
+            conn.request(
+                "POST",
+                "/api/ask",
+                json.dumps({"request": "Check the boundary", "agent": "codex", "model": "quick"}),
+                {"Content-Type": "application/json"},
+            )
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            job_id = json.loads(response.read())["job_id"]
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                conn.request("GET", f"/api/job?id={job_id}&offset=0")
+                job = json.loads(conn.getresponse().read())
+                if job["status"] == "done":
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("the selected agent did not finish")
+            self.assertEqual(job["exit_code"], 0, job["text"])
+            record = json.loads(next((self.home / "var/asks").glob("*.json")).read_text())
+            self.assertEqual((record["agent"], record["model"], record["session"]), ("codex", "test-model", THREAD))
+        finally:
+            proc.send_signal(signal.SIGINT)
+            self.assertEqual(proc.wait(timeout=15), 0)
 
     def test_an_ask_from_the_console_is_a_chat_with_its_interview_and_its_runs(self) -> None:
         self.agents_file()

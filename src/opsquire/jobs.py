@@ -152,6 +152,8 @@ class Jobs:
                 "-m",
                 "opsquire",
                 "ask",
+                *(["--agent", agent] if agent else []),
+                *(["--model", model] if model else []),
                 *(["--resume", resume] if resume else []),
                 *(["--fresh"] if fresh and resume else []),
                 *([request] if request else []),

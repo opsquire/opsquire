@@ -47,9 +47,15 @@
     },
     "codex": {
       "enabled": false,
-      "reason": "Codex runs under its own approval rules, which opsquire cannot inspect. Enable only after reviewing that they keep it off production and away from credentials.",
-      "argv": ["codex", "exec", "-s", "workspace-write", "-C", "{home}", "--skip-git-repo-check", "{system}\n\n{prompt}"],
-      "output": "text"
+      "reason": "Turn on in the home's retinue.json once Codex's managed permission profile keeps the boundary (README: Agents, Codex); a Codex ask that fails the boundary check is stopped before it changes anything.",
+      "about": "Codex CLI headless (codex exec). Its sandbox is Codex's own managed permission profile, so no sandbox flag is passed; commands outside it fail rather than ask, and opsquire's tool approvals do not reach it.",
+      "argv": ["codex", "exec", "--json", "--skip-git-repo-check", "-C", "{home}", "-c", "approval_policy=\"never\"", "-c", "project_doc_max_bytes=262144", "{resume*}", "{system}\n\n{prompt}"],
+      "resume_argv": ["resume", "{session}"],
+      "model_argv": ["-m", "{model}"],
+      "billing": {"key_env": "OPENAI_API_KEY", "plan": "your ChatGPT plan", "key": "your OpenAI API key"},
+      "output": "codex-json",
+      "limit_re": "hit your usage limit(?:.*?try again at (?P<at>\\d{1,2}(?::\\d{2})?\\s*[ap]m))?",
+      "limit_tz": "local"
     }
   }
 }
