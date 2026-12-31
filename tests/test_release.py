@@ -507,6 +507,16 @@ class ReleaseScripts(unittest.TestCase):
         self.assertEqual(clean_text.hits("zorblax2 and zorblax-3 on zorblaxes or xzorblax"), ["zorblax"])
         self.assertEqual(clean_text.hits("zorblaxes or xzorblax"), [], "never inside a longer word")
 
+    def test_a_listed_word_inside_an_allowed_context_is_not_a_hit(self) -> None:
+        for name in ("OPSQUIRE_BANNED_WORDS", "OPSQUIRE_ALLOWED_CONTEXTS"):
+            self.addCleanup(os.environ.pop, name, None)
+        os.environ["OPSQUIRE_BANNED_WORDS"] = "zorblax"
+        os.environ["OPSQUIRE_ALLOWED_CONTEXTS"] = "# the tool, not the company\nzorblax[ -]cli\\b\n\n\\.zorblax/"
+        clean_text = self.load("clean_text")
+        self.assertEqual(clean_text.hits("Zorblax CLI, zorblax-cli and ~/.zorblax/config"), [])
+        self.assertEqual(clean_text.hits("Zorblax CLI talks to zorblax2"), ["zorblax"], "outside a context it counts")
+        self.assertEqual(clean_text.hits("zorblax client"), ["zorblax"], "a context must cover the whole word")
+
     def test_the_word_check_reads_every_version_path_and_message_of_a_history(self) -> None:
         self.addCleanup(os.environ.pop, "OPSQUIRE_BANNED_WORDS", None)
         os.environ["OPSQUIRE_BANNED_WORDS"] = "zorblax"

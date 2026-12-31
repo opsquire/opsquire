@@ -235,6 +235,26 @@ class LockTest(OpsTestCase):
             self.assertEqual([h.run_id for h in locks.holders()["web1"]], ["R1_apply"])
             self.assertEqual(json.loads((locks_dir() / locks.QUEUE_FILE).read_text()), [])
 
+    def test_handover_warns_of_a_live_lock_its_run_would_meet(self) -> None:
+        self.new("reader", "print(1)\n")
+        self.new("writer", "print('w')\n", "--changes-prod", "--rollback", "none needed")
+        self.assertEqual(self.cli("run", "writer").returncode, 0)
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.write_lock("web1", dead.pid)
+        self.assertNotIn("locked", self.cli("handover", "reader").stderr, "a dead run's lock holds nobody up")
+        self.write_lock("web1", os.getpid(), mode="shared")
+        self.assertEqual(json.loads(self.cli("handover", "reader", "--json").stdout)["locked_by"], [])
+        self.write_lock("web1/nginx", os.getpid())
+        handed = self.cli("handover", "reader")
+        self.assertEqual(handed.returncode, 0, handed.stderr)
+        self.assertIn("targets locked by other run R1 (exclusive, since x). Until it ends, this run", handed.stderr)
+        self.write_lock("web1", os.getpid(), run_id="R1_apply")
+        handed = self.cli("handover", "writer", "--apply", "--json")
+        self.assertIn("another apply is changing these targets: other run R1_apply (exclusive, since x)", handed.stderr)
+        locked = json.loads(handed.stdout)["locked_by"]
+        self.assertEqual([(h["task_id"], h["run_id"]) for h in locked], [("other", "R1_apply")])
+
     def test_fencing_tokens_only_go_up_per_target(self) -> None:
         from opsquire import locks
 

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -38,6 +39,35 @@ class RunnerTest(OpsTestCase):
         self.assertNotIn("SECRET-TOKEN-123456", log + Path(rec["paths"]["events"]).read_text())
         self.assertTrue(Path(rec["paths"]["snapshot"]).is_dir())
         self.assertEqual(json.loads(self.cli("ls", "--json").stdout)[0]["status"], "done")
+
+    def test_token_shaped_output_is_masked_and_counted_but_never_in_the_snapshot(self) -> None:
+        self.config.write_text(json.dumps({"mask_patterns": [r"internal-\S+"]}))
+        aws = "AKIA" + "IOSFODNN7EXAMPLE"
+        key = ["-----BEGIN RSA PRIVATE KEY-----", "MIIEow" + "IBAAKCAQEA", "-----END RSA PRIVATE KEY-----"]
+        self.new(
+            "masked",
+            "import os\n\nimport opsquire_helpers as sq\n\n"
+            f"print('token', os.environ['TOKEN'], {aws!r})\n"
+            + "".join(f"print({line!r})\n" for line in key)
+            + "print('after the key')\nprint('ref internal-1234')\nsq.data('lookup', ref='internal-5678')\n",
+            "--cred",
+            "TOKEN=metrics.prod.token",
+        )
+        r = self.cli("run", "masked")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rec = self.last("masked")
+        self.assertEqual(rec["redactions"], 5)
+        log = Path(rec["paths"]["output"]).read_text()
+        events = Path(rec["paths"]["events"]).read_text()
+        self.assertIn("token [REDACTED:metrics.prod.token] [masked:aws_access_key]", log)
+        self.assertEqual(log.count("[masked:private_key]"), 3)
+        self.assertIn("after the key", log)
+        self.assertIn("ref [masked:custom]", log)
+        for secret in ("SECRET-TOKEN-123456", aws, key[1], "internal-1234", "internal-5678"):
+            self.assertNotIn(secret, r.stdout + r.stderr + log + events)
+        snapshot = next(Path(rec["paths"]["snapshot"]).rglob("main.py")).read_text()
+        self.assertIn(aws, snapshot)
+        self.assertIn(key[1], snapshot)
 
     def test_prod_task_dry_apply_and_abort(self) -> None:
         self.new(
@@ -82,6 +112,66 @@ class RunnerTest(OpsTestCase):
         rec = self.last("crash")
         self.assertEqual((rec["status"], rec["targets"]["web1"]["status"]), ("failed", "failed"))
         self.assertIn("RuntimeError: boom", Path(rec["paths"]["output"]).read_text())
+
+    def test_a_script_past_its_timeout_ends_timed_out_with_everything_it_started_gone(self) -> None:
+        from opsquire.model import left_running
+
+        body = "import subprocess\nimport time\n\nsubprocess.Popen(['sleep', '60'])\nprint('started')\ntime.sleep(60)\n"
+        self.set_meta(self.new("sleepy", body), timeout_s=1)
+        r = self.cli("run", "sleepy")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        rec = self.last("sleepy")
+        self.assertEqual((rec["status"], rec["limits"]), ("timed_out", {"timeout_s": 1}))
+        self.assertEqual(rec["last_error"], "timed out after 1s (timeout_s)")
+        self.assertLess(rec["duration_s"], 30)
+        sent = [e["msg"].split(": ")[1].split()[0] for e in self.events(rec) if e["event"] == "timed_out"]
+        self.assertEqual(sent, ["SIGINT"])
+        self.assertEqual(left_running(Path(rec["paths"]["dir"])), [], "the script and its child are gone")
+
+    def test_a_script_that_traps_sigint_past_its_timeout_exits_cleanly_and_ends_timed_out(self) -> None:
+        body = (
+            "import signal\nimport sys\nimport time\nfrom types import FrameType\n\n\n"
+            "def stop(_sig: int, _frame: FrameType | None) -> None:\n    print('cleaned up')\n    sys.exit(130)\n\n\n"
+            "signal.signal(signal.SIGINT, stop)\ntime.sleep(60)\n"
+        )
+        self.set_meta(self.new("trapping", body), timeout_s=1)
+        self.assertEqual(self.cli("run", "trapping").returncode, 1)
+        rec = self.last("trapping")
+        self.assertEqual((rec["status"], rec["exit_code"]), ("timed_out", 130))
+        self.assertIn("cleaned up", Path(rec["paths"]["output"]).read_text())
+
+    def test_a_script_deaf_to_sigint_and_sigterm_past_its_timeout_is_killed(self) -> None:
+        body = (
+            "import signal\nimport time\n\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint('deaf')\ntime.sleep(60)\n"
+        )
+        self.set_meta(self.new("deaf", body), timeout_s=1)
+        self.assertEqual(self.cli("run", "deaf").returncode, 1)
+        rec = self.last("deaf")
+        self.assertEqual((rec["status"], rec["exit_code"]), ("timed_out", -9))
+        sent = [e["msg"].split(": ")[1].split()[0] for e in self.events(rec) if e["event"] == "timed_out"]
+        self.assertEqual(sent, ["SIGINT", "SIGTERM", "SIGKILL"])
+
+    def test_a_chatty_script_past_its_output_cap_is_cut_and_keeps_running(self) -> None:
+        body = (
+            "import opsquire_helpers as sq\n\nfor i in range(500):\n    print(f'line {i}')\nsq.result('kept running')\n"
+        )
+        folder = self.new("chatty", body)
+        self.set_meta(folder, max_output_mb=0.002)
+        r = self.cli("run", "chatty")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rec = self.last("chatty")
+        self.assertEqual((rec["status"], rec["output_truncated"]), ("ok", True))
+        self.assertEqual(rec["results"], ["kept running"])
+        log = Path(rec["paths"]["output"]).read_text()
+        self.assertIn("line 0\n", log)
+        self.assertNotIn("line 499", log)
+        self.assertRegex(
+            log, r"output.log passed max_output_mb \(0.002 MB\) at \d+ bytes: further script output is dropped"
+        )
+        self.assertLess(len(log.encode()), 4096)
+        state = json.loads(self.cli("threads", "--json").stdout)
+        self.assertEqual(state["tasks"][folder.name]["limits"], {"max_output_mb": 0.002})
 
     def test_missing_credential_blocks(self) -> None:
         self.new("nocred", "print('hi')\n", "--cred", "X=metrics.prod.missing")
@@ -153,6 +243,57 @@ class RunnerTest(OpsTestCase):
             self.assertFalse(Path(ran).exists(), "the private copy goes when the run ends")
         else:
             self.assertEqual((r.returncode, rec["status"]), (2, "blocked"), r.stderr)
+
+    def test_an_edit_while_a_run_lints_waits_for_the_next_run(self) -> None:
+        from opsquire.lint import find_tool
+
+        lib = self.fixture("web1_words", "shared words", body="WORD = 'before'\n")
+        body = "import opsquire_helpers as sq\n\nsq.result(sq.use('web1_words').WORD)\n"
+        folder = self.new("reader", body, "--uses", lib.name)
+        ruff = self.tmp / "ruff"
+        ruff.write_text(f'#!/bin/sh\necho "WORD = \'after\'" > {lib / "main.py"}\nexec {find_tool("ruff")} "$@"\n')
+        ruff.chmod(0o755)
+        self.env["OPSQUIRE_RUFF"] = str(ruff)
+        r = self.cli("run", folder.name)
+        rec = self.last(folder.name)
+        self.assertEqual((r.returncode, rec["status"], rec["results"]), (0, "ok", ["before"]), r.stdout + r.stderr)
+        checked = json.loads((folder / ".lint.json").read_text())["content_hash"]
+        self.cli("run", folder.name)
+        self.assertEqual(self.last(folder.name)["results"], ["after"])
+        self.assertNotEqual(json.loads((folder / ".lint.json").read_text())["content_hash"], checked)
+
+    def test_a_lint_failure_at_run_time_names_the_files_where_their_author_finds_them(self) -> None:
+        folder = self.new("unused", "import os\n")
+        r = self.cli("run", folder.name)
+        rec = self.last(folder.name)
+        self.assertEqual((r.returncode, rec["status"]), (2, "blocked"), r.stdout + r.stderr)
+        said = Path(rec["paths"]["output"]).read_text() + json.loads((folder / ".lint.json").read_text())["output"]
+        self.assertIn(f"{folder / 'main.py'}:1:8", said)
+        self.assertNotIn(rec["paths"]["dir"], said)
+
+    def test_event_fields_named_like_the_records_own_keys_are_kept_beside_them(self) -> None:
+        row = {"event": "fill", "msg": "hello", "level": "error", "src": "printer", "self": "/rows/1", "seq": 7}
+        body = (
+            "import json\n\nimport opsquire_helpers as sq\n\n"
+            f"sq.data('row', **{row!r})\n"
+            "sq.target('web1', 'ok', 'fine', **{'status': 'RUNNING', 'target': 'api'})\n"
+            "raw = {'event': 'data', 'msg': 'raw', 'ts': 'never', 'run_id': 'mine'}\n"
+            "print('@@OPSQUIRE ' + json.dumps(raw), flush=True)\n"
+        )
+        folder = self.new("fields", body)
+        r = self.cli("run", folder.name)
+        rec = self.last(folder.name)
+        self.assertEqual((r.returncode, rec["status"], rec["last_error"]), (0, "ok", ""), r.stdout + r.stderr)
+        self.assertEqual(rec["counts"]["error"], 0, "a field named level is a value, not the event's level")
+        spread, target, raw = (e for e in self.events(rec) if e["src"] == "script")
+        self.assertEqual((spread["event"], spread["msg"], spread["level"]), ("data", "row", "info"))
+        kept = {"event_": "fill", "msg_": "hello", "level_": "error", "src_": "printer", "self": "/rows/1", "seq_": 7}
+        self.assertEqual({k: spread[k] for k in kept}, kept)
+        self.assertEqual(
+            (target["target"], target["status"], target["target_"], target["status_"]), ("web1", "ok", "api", "RUNNING")
+        )
+        self.assertEqual((raw["run_id"], raw["run_id_"], raw["ts_"]), (rec["run_id"], "mine", "never"))
+        self.assertGreater(raw["seq"], spread["seq"])
 
     def test_a_run_refuses_general_scripts_its_scripts_name_without_uses(self) -> None:
         lib = Path(self.cli("new", "web1", "lib", "--general", "--purpose", "shared").stdout.strip())
@@ -535,3 +676,79 @@ class Bundle(unittest.TestCase):
         self.assertEqual(r.stdout, "42 __main__\n")
         self.assertIn('File "payload.py", line 6, in <module>', r.stderr)
         self.assertIn("raise ValueError('boom')", r.stderr)
+
+
+class Use(unittest.TestCase):
+    def test_threads_calling_use_at_once_each_get_the_loaded_module(self) -> None:
+        from opsquire.model import HELPERS_DIR
+
+        sys.path.insert(0, str(HELPERS_DIR))
+        try:
+            import opsquire_helpers as sq
+        finally:
+            sys.path.pop(0)
+        self.enterContext(mock.patch.dict(sys.modules))
+        self.enterContext(mock.patch.object(sys, "path", [*sys.path]))
+        with tempfile.TemporaryDirectory() as d:
+            lib = Path(d) / "web1_slow"
+            lib.mkdir()
+            (lib / "main.py").write_text("import time\n\ntime.sleep(0.3)\nWORD = 'loaded'\n")
+            with mock.patch.dict(os.environ, {"OPSQUIRE_GENERAL": d}), ThreadPoolExecutor(4) as pool:
+                words = list(pool.map(lambda _: sq.use("web1_slow").WORD, range(4)))
+        self.assertEqual(words, ["loaded"] * 4)
+
+
+class Masking(unittest.TestCase):
+    KINDS = [
+        (
+            "private_key",
+            "-----BEGIN PRIVATE KEY-----\nMIIEv" + "QIBADANBgkq\n-----END PRIVATE KEY-----",
+            "[masked:private_key]",
+            "-----BEGIN PUBLIC KEY-----\nMIIBIj" + "ANBgkqhkiG9w\n-----END PUBLIC KEY-----",
+        ),
+        (
+            "authorization",
+            "Authorization: Bearer " + "abc123.def_456",
+            "Authorization: Bearer [masked:authorization]",
+            "token_type: Bearer abc123.def_456",
+        ),
+        (
+            "authorization",
+            "authorization: Basic " + "dXNlcjpwYXNz",
+            "authorization: Basic [masked:authorization]",
+            "Authorization: Digest username=dXNlcjpwYXNz",
+        ),
+        ("aws_access_key", "ASIA" + "IOSFODNN7EXAMPLE", "[masked:aws_access_key]", "AKIA" + "IOSFODNN7EXAMPL"),
+        ("github_token", "ghp_" + "a1B2" * 9, "[masked:github_token]", "ghp_" + "a1B2" * 8),
+        ("github_token", "github_pat_" + "a1B2" * 6, "[masked:github_token]", "github_pat_" + "a1B2" * 5),
+        ("slack_token", "xoxb-" + "1234567890-abcdef", "[masked:slack_token]", "xoxz-" + "1234567890-abcdef"),
+        ("api_key", "sk-" + "A1b2" * 7 + "x", "[masked:api_key]", "sk-" + "A1b2" * 7),
+        (
+            "jwt",
+            "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
+            "[masked:jwt]",
+            "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxIn0",
+        ),
+    ]
+
+    def test_each_built_in_kind_is_masked_and_counted_and_its_near_miss_is_not(self) -> None:
+        from opsquire.creds import Redactor
+
+        for kind, hit, masked, near_miss in self.KINDS:
+            with self.subTest(kind, hit=hit):
+                redact = Redactor([])
+                self.assertEqual(redact(f"got {hit} here"), f"got {masked} here")
+                self.assertEqual(redact.count, 1)
+                self.assertEqual(redact(f"got {near_miss} here"), f"got {near_miss} here")
+                self.assertEqual(redact.count, 1)
+
+    def test_a_key_printed_line_by_line_stays_masked_on_its_stream_until_its_end_line(self) -> None:
+        from opsquire.creds import Redactor
+
+        redact = Redactor([])
+        self.assertEqual(redact("key: -----BEGIN EC PRIVATE KEY-----", "out"), "key: [masked:private_key]")
+        self.assertEqual(redact("MHcCAQEE" + "IDbl", "out"), "[masked:private_key]")
+        self.assertEqual(redact("progress 50%", "err"), "progress 50%")
+        self.assertEqual(redact("-----END EC PRIVATE KEY----- done", "out"), "[masked:private_key] done")
+        self.assertEqual(redact("next line", "out"), "next line")
+        self.assertEqual(redact.count, 1)

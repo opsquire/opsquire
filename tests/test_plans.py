@@ -41,6 +41,54 @@ class PlanTest(OpsTestCase):
         self.assertEqual(json.loads(self.cli("show", plan.name, "--json").stdout)["status"], "done")
         self.assertEqual(json.loads(self.cli("ls", "--kind", "plan", "--json").stdout)[0]["id"], plan.name)
 
+    def test_a_verify_steps_dry_failure_warns_and_leaves_the_apply_free(self) -> None:
+        marker = self.tmp / "changed"
+        body = self.CONFIRM_BODY.replace('sq.step("Apply")', f'sq.step("Apply")\n        Path({str(marker)!r}).touch()')
+        change = self.new("change", "from pathlib import Path\n\n" + body, *self.CHANGING)
+        check = self.new(
+            "check", f"import sys\nfrom pathlib import Path\n\nsys.exit(not Path({str(marker)!r}).exists())\n"
+        )
+        plan = self.make_plan(change, check, extra={"1": {"verify": True}})
+        self.assertEqual(self.cli("run", plan.name).returncode, 0)
+        rec = self.plan_rec(plan)
+        self.assertEqual((rec["status"], [s["status"] for s in rec["steps"]]), ("ok", ["ok", "failed"]))
+        self.assertIn("a verify step's dry run does not count", rec["warnings"][-1])
+        r = self.cli("run", plan.name, "--apply", answers=[("[y/N]", "y")])
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual([s["status"] for s in self.plan_rec(plan)["steps"]], ["ok", "ok"])
+
+    def test_a_pre_run_keeps_unchanged_steps_from_the_last_one(self) -> None:
+        first = self.new("first", self.CONFIRM_BODY, *self.CHANGING)
+        second = self.new("second", "import sys\n\nsys.exit(1)\n")
+        plan = self.make_plan(first, second)
+        self.assertEqual(self.cli("run", plan.name).returncode, 1)
+        (second / "main.py").write_text("print(1)\n")
+        self.assertEqual(self.cli("run", plan.name).returncode, 0)
+        rec = self.plan_rec(plan)
+        self.assertEqual(len(json.loads(self.cli("runs", first.name, "--json").stdout)), 1)
+        self.assertEqual(
+            rec["steps"][0]["reused_from"], json.loads(self.cli("runs", plan.name, "--json").stdout)[0]["run_id"]
+        )
+        r = self.cli("run", plan.name, "--apply", answers=[("[y/N]", "y")])
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual([s["mode"] for s in self.plan_rec(plan)["steps"]], ["apply", "read"])
+
+        (first / "main.py").write_text(self.CONFIRM_BODY + "\n")
+        self.assertEqual(self.cli("run", plan.name).returncode, 0)
+        self.assertNotIn("reused_from", self.plan_rec(plan)["steps"][0], "an apply since, and the step changed")
+        self.assertEqual(self.cli("run", plan.name).returncode, 0)
+        self.assertIn("reused_from", self.plan_rec(plan)["steps"][0])
+        self.assertEqual(self.cli("run", plan.name, "--from-start").returncode, 0)
+        self.assertNotIn("reused_from", self.plan_rec(plan)["steps"][0])
+
+    def test_a_plain_reading_steps_dry_failure_still_stops_the_pre_run(self) -> None:
+        bad = self.new("bad", "import sys\n\nsys.exit(1)\n")
+        after = self.new("after", "print(1)\n")
+        plan = self.make_plan(bad, after)
+        self.assertEqual(self.cli("run", plan.name).returncode, 1)
+        self.assertEqual([s["status"] for s in self.plan_rec(plan)["steps"]], ["failed", "skipped"])
+        self.assertEqual(self.cli("run", plan.name, "--apply").returncode, 2)
+
     def test_plan_stops_at_failure_and_runs_rollback_only_in_apply(self) -> None:
         marker = self.tmp / "rolled-back"
         ok = self.new("prep", "print(1)\n")
@@ -61,7 +109,7 @@ class PlanTest(OpsTestCase):
         self.assertEqual([s["status"] for s in rec["steps"]], ["ok", "failed", "skipped"])
         self.assertEqual(rec["steps"][1]["rollback"]["status"], "ok")
         self.assertTrue(marker.exists())
-        self.assertIn("step 2", rec["last_error"])
+        self.assertEqual(rec["last_error"], f"step 2 ({bad.name}) ended failed: exit code 1")
 
     def test_a_plans_lock_covers_its_rollback_targets(self) -> None:
         from opsquire import locks
@@ -130,6 +178,36 @@ class PlanTest(OpsTestCase):
         self.assertNotIn("Traceback", err)
         self.assertEqual([s["status"] for s in self.plan_rec(plan)["steps"]], ["interrupted", "skipped"])
 
+    def test_a_steps_timeout_ends_that_step_timed_out_and_stops_the_plan(self) -> None:
+        slow = self.new("slow", "import time\n\ntime.sleep(60)\n")
+        self.set_meta(slow, timeout_s=1)
+        later = self.new("later", "print(1)\n")
+        plan = self.make_plan(slow, later)
+        r = self.cli("run", plan.name)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        rec = self.plan_rec(plan)
+        self.assertEqual([s["status"] for s in rec["steps"]], ["timed_out", "skipped"])
+        self.assertEqual(rec["status"], "failed")
+        self.assertIn("ended timed_out", rec["last_error"])
+        self.set_meta(plan, timeout_s=1)
+        errors = " ".join(json.loads(self.cli("show", plan.name, "--json").stdout)["meta_errors"])
+        self.assertIn("timeout_s and max_output_mb belong on the step tasks", errors)
+
+    def test_a_stopped_plan_carries_its_steps_error_on_one_bounded_line(self) -> None:
+        from opsquire.plan import CAUSE_CHARS
+
+        body = "import opsquire_helpers as sq\n\n\ndef main() -> None:\n"
+        body += "    sq.target('web1', 'failed', 'disk full on web5\\n' + 'x' * 400)\n\n\nsq.run(main)\n"
+        bad = self.new("bad", body)
+        plan = self.make_plan(bad)
+        self.assertEqual(self.cli("run", plan.name).returncode, 1)
+        rec = self.plan_rec(plan)
+        head = f"step 1 ({bad.name}) ended failed: "
+        self.assertTrue(rec["last_error"].startswith(head + "disk full on web5 xxx"), rec["last_error"])
+        self.assertTrue(rec["last_error"].endswith("x..."))
+        self.assertEqual(len(rec["last_error"]), len(head) + CAUSE_CHARS)
+        self.assertEqual(rec["steps"][0]["last_error"], "disk full on web5\n" + "x" * 400, "the step keeps it whole")
+
     def test_plan_validation(self) -> None:
         a = self.new("a", "print(1)\n")
         plan = self.make_plan(a)
@@ -141,6 +219,111 @@ class PlanTest(OpsTestCase):
         self.assertIn("plans do not nest", errors)
         self.assertEqual(self.cli("new", "web1", "empty", "--plan", "--purpose", "p").returncode, 2)
         self.assertIn("no arguments", self.cli("run", plan.name, "--", "x").stderr)
+
+    def test_a_plan_with_a_retired_step_says_which_and_what_to_do(self) -> None:
+        def meta_errors(plan: Path) -> list[str]:
+            errors: list[str] = json.loads(self.cli("show", plan.name, "--json").stdout)["meta_errors"]
+            self.assertFalse([e for e in errors if "or retired task" in e], errors)
+            return errors
+
+        def abandoned(task: Path) -> str:
+            r = self.cli("close", task.name, "--outcome", "abandoned", "--note", "dropped")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return (
+                f"step 1: {task.name!r} was abandoned; reopen it "
+                f'(`opsquire reopen {task.name} --note "why"`) or name another task'
+            )
+
+        a, b = self.new("a", "print(1)\n"), self.new("b", "print(1)\n")
+        plan = self.make_plan(a)
+        r = self.cli("supersede", a.name, "--by", b.name, "--note", "b does it")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        superseded = f"step 1: {a.name!r} was superseded by {b.name}; name that task instead"
+        self.assertIn(superseded, meta_errors(plan))
+        r = self.cli("lint", plan.name)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(superseded, r.stdout)
+
+        c = self.new("c", "print(1)\n")
+        plan = self.make_plan(c, name="flow2")
+        self.assertIn(abandoned(c), meta_errors(plan))
+
+        d = self.new("d", "print(1)\n")
+        plan = self.make_plan(d, name="flow3")
+        self.set_meta(d, archived={"note": "ran before opsquire", "history": []})
+        archived = f"step 1: {d.name!r} is archived (historical record, not runnable); name a live task"
+        self.assertIn(archived, meta_errors(plan))
+
+        e, f = self.new("e", "print(1)\n"), self.new("f", "print(1)\n")
+        plan = self.make_plan(e, name="flow4", extra={"0": {"on_failure": f.name}})
+        self.assertIn(abandoned(f), meta_errors(plan))
+
+    def test_new_plan_says_why_a_step_is_refused(self) -> None:
+        general = Path(self.cli("new", "web1", "helper", "--general", "--purpose", "a helper").stdout.strip())
+        plan = self.make_plan(self.new("a", "print(1)\n"))
+        broken = self.new("broken", "print(1)\n")
+        (broken / "meta.json").write_text(json.dumps({"schema": 1, "kind": "task"}))
+        tasks = sorted((self.home / "tasks").rglob("*"))
+
+        def refused(step: Path) -> str:
+            r = self.cli("new", "web1", "p", "--plan", "--purpose", "a plan", "--step", step.name)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertEqual(sorted((self.home / "tasks").rglob("*")), tasks)
+            return r.stderr.strip()
+
+        self.assertEqual(
+            refused(general),
+            f"opsquire: nothing created: step {general.name} is a general script; a plan's steps are tasks, so name a "
+            "task that uses it",
+        )
+        self.assertEqual(
+            refused(plan),
+            f"opsquire: nothing created: step {plan.name} is a plan, and plans do not nest; name its steps instead",
+        )
+        message = refused(broken)
+        self.assertTrue(message.startswith(f"opsquire: nothing created: step {broken.name} has invalid meta.json: "))
+        self.assertTrue(message.endswith("; fix it, then create the plan again"), message)
+
+    def test_a_retired_plan_says_who_decided_it_and_how_to_reopen_it(self) -> None:
+        a = self.new("a", "print(1)\n")
+        plan = self.make_plan(a)
+        self.assertEqual(self.cli("close", plan.name, "--outcome", "abandoned", "--note", "not needed").returncode, 0)
+        for extra in ([], ["--apply"]):
+            r = self.cli("run", plan.name, *extra)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertTrue(r.stderr.startswith(f"opsquire: {plan.name} was abandoned ("), r.stderr)
+            self.assertTrue(
+                r.stderr.endswith(
+                    f'): not needed; `opsquire reopen {plan.name} --note "why"` if it must run after all\n'
+                ),
+                r.stderr,
+            )
+            self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(json.loads(self.cli("runs", plan.name, "--json").stdout), [])
+        self.assertEqual(self.cli("reopen", plan.name, "--note", "needed after all").returncode, 0)
+        r = self.cli("run", plan.name)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        plan2 = self.make_plan(a, name="flow2")
+        r = self.cli("supersede", plan2.name, "--by", plan.name, "--note", "the first does it")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.cli("run", plan2.name)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith(f"opsquire: {plan2.name} was superseded by {plan.name} ("), r.stderr)
+        self.assertTrue(
+            r.stderr.endswith(f'; `opsquire reopen {plan2.name} --note "why"` if it must run after all\n'), r.stderr
+        )
+
+        plan3 = self.make_plan(a, name="flow3")
+        self.set_meta(plan3, archived={"note": "ran before opsquire", "history": []})
+        r = self.cli("run", plan3.name)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(
+            r.stderr,
+            f"opsquire: {plan3.name} is archived (historical record, not runnable); see archived.note in its "
+            "meta.json\n",
+        )
 
     def test_staged_apply_stays_open_until_its_verify_check_passes(self) -> None:
         body = (
@@ -327,7 +510,7 @@ class PlanTest(OpsTestCase):
         self.assertEqual([(s["task"], s["status"]) for s in killed["steps"]], [(first.name, "ok")])
         with mock.patch.dict(os.environ, self.env):
             task = load_task(plan)
-            unwritten = [dict(killed, steps=[], current=1)]
+            unwritten: list[dict[str, Any]] = [dict(killed, steps=[], current=1)]
             self.assertEqual(list(schedule.done_steps(task, unwritten)), [0], "step 1's own run ended ok")
             self.assertIsNone(schedule.recovered(task, unwritten)[1])
         item = json.loads(self.cli("threads", "--json").stdout)["inbox"][0]
@@ -423,6 +606,66 @@ class PlanTest(OpsTestCase):
         self.assertEqual(json.loads(self.cli("threads", "--json").stdout)["inbox"], [], "nothing left for the group")
         self.assertEqual(self.cli("run", plan.name, "--verify").returncode, 0)
         self.assertEqual(self.plan_rec(plan)["mode"], "verify")
+
+    def test_a_failed_verify_check_after_an_ok_apply_fails_the_step_rolls_back_and_stops_the_plan(self) -> None:
+        from opsquire import schedule
+        from opsquire.model import load_task
+        from opsquire.query import runs_for
+
+        marker = self.tmp / "rolled-back"
+        change = self.new("change", self.CONFIRM_BODY, "--changes-prod", "--rollback", "undo")
+        (change / "verify.py").write_text(
+            "import opsquire_helpers as sq\n\n\ndef main() -> None:\n    sq.target('web1', 'failed', 'still v1')\n\n\n"
+            "if __name__ == '__main__':\n    sq.run(main)\n"
+        )
+        after = self.new("after", "print(1)\n")
+        undo = self.new("undo", f"from pathlib import Path\n\nPath({str(marker)!r}).touch()\n")
+        plan = self.make_plan(change, after, extra={"0": {"on_failure": undo.name}})
+        dry = self.cli("run", plan.name)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        dry_run = self.plan_rec(plan)["run_id"]
+        r = self.cli("run", plan.name, "--apply", answers=[("[y/N]", "y")])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        rec = self.plan_rec(plan)
+        self.assertEqual(rec["status"], "failed")
+        self.assertEqual([s["status"] for s in rec["steps"]], ["failed", "skipped"])
+        step = rec["steps"][0]
+        self.assertEqual(step["last_error"], "applied ok, but its verify check ended failed: still v1")
+        self.assertEqual(rec["last_error"], f"step 1 ({change.name}) ended failed: {step['last_error']}")
+        self.assertEqual((step["verify"]["status"], step["rollback"]["status"]), ("failed", "ok"))
+        runs = json.loads(self.cli("runs", change.name, "--json").stdout)
+        self.assertEqual(
+            [(x["mode"], x["status"]) for x in runs], [("dry", "ok"), ("apply", "ok"), ("verify", "failed")]
+        )
+        self.assertTrue(marker.exists())
+        after_runs = json.loads(self.cli("runs", after.name, "--json").stdout)
+        self.assertEqual([(x["mode"], x["plan_run"]) for x in after_runs], [("read", dry_run)])
+        with mock.patch.dict(os.environ, self.env):
+            task, plan_runs = load_task(plan), runs_for(plan.name)
+            self.assertEqual(schedule.done_steps(task, plan_runs), {})
+            stop = schedule.stopped(task, plan_runs)
+        assert stop is not None
+        self.assertEqual(
+            (stop["at"], stop["reason"]), (0, "failed: applied ok, but its verify check ended failed: still v1")
+        )
+
+    def test_a_stopped_plan_says_why_a_steps_verify_check_could_not_start(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root writes through read-only modes")
+        change = self.new("change", "print(1)\n", "--changes-prod", "--rollback", "undo")
+        runs = self.home / "var/runs" / change.name
+        (change / "main.py").write_text(
+            f"import os\n\nimport opsquire_helpers as sq\n\nif sq.APPLY:\n    os.chmod({str(runs)!r}, 0o500)\n"
+        )
+        plan = self.make_plan(change)
+        self.assertEqual(self.cli("run", plan.name).returncode, 0)
+        self.addCleanup(runs.chmod, 0o700)
+        r = self.cli("run", plan.name, "--apply", answers=[("[y/N]", "y")])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        rec = self.plan_rec(plan)
+        why = f"applied ok, but its verify check ended failed: cannot write {runs}"
+        self.assertTrue(rec["steps"][0]["last_error"].startswith(why), rec["steps"][0]["last_error"])
+        self.assertTrue(rec["last_error"].startswith(f"step 1 ({change.name}) ended failed: {why}"), rec["last_error"])
 
     def test_a_running_schedule_carries_what_its_bar_shows(self) -> None:
         gate = self.tmp / "gate"
