@@ -27,6 +27,19 @@ class LintTest(OpsTestCase):
         self.assertIn("lint or tests failed", rec["last_error"])
         self.assertFalse(any(e["event"] == "spawn" for e in self.events(rec)))
 
+    def test_lint_refuses_limits_that_are_not_positive_numbers_and_new_adds_none(self) -> None:
+        folder = self.new("limited", "print(1)\n")
+        self.assertFalse({"timeout_s", "max_output_mb"} & set(json.loads((folder / "meta.json").read_text())))
+        for timeout, cap in ((0, -1), (-5, 0), (True, "5")):
+            self.set_meta(folder, timeout_s=timeout, max_output_mb=cap)
+            r = self.cli("lint", folder.name)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("timeout_s must be a positive number", r.stdout)
+            self.assertIn("max_output_mb must be a positive number", r.stdout)
+        self.set_meta(folder, timeout_s=0.5, max_output_mb=10)
+        r = self.cli("lint", folder.name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_a_part_target_warns_about_scripts_reading_targets_and_hosts_name_the_machine(self) -> None:
         body = "import opsquire_helpers as sq\n\nprint('hosts', sq.HOSTS, 'targets', sq.TARGETS)\n"
         task = self.new("parts", body, "--target", "web1/nginx", "--target", "web1/api")
@@ -89,7 +102,8 @@ class LintTest(OpsTestCase):
         saved = (folder / ".lint.json").read_text()
         for text in (r.stdout, r.stderr, saved):
             self.assertNotIn("SECRET-TOKEN-123456", text)
-        self.assertNotEqual(self.cli("run", folder.name).returncode, 0)
+        self.assertEqual(self.cli("run", folder.name).returncode, 2)
+        self.assertIn("symlinks are never task files", self.last(folder.name)["last_error"])
         (folder / "input.sh").unlink()
         (folder / "lib").unlink()
         self.assertEqual(self.cli("lint", folder.name).returncode, 0)

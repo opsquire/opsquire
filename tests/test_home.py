@@ -469,6 +469,16 @@ class HomeTest(OpsTestCase):
         (self.home / "requirements.txt").write_text("mypy\n")
         self.assertIn("ok   libraries: all 1 in requirements.txt installed", self.cli("doctor").stdout)
 
+    def test_doctor_fails_an_invalid_mask_pattern_by_its_index(self) -> None:
+        self.assertIn("ok   mask patterns: the built-in ones", self.cli("doctor").stdout.splitlines())
+        self.config.write_text(json.dumps({"mask_patterns": ["internal-[0-9]+", "(unclosed"]}))
+        r = self.cli("doctor", "--json")
+        self.assertFalse(json.loads(r.stdout)["ok"])
+        line = next(c for c in json.loads(r.stdout)["checks"] if "mask patterns" in c)
+        self.assertTrue(line.startswith('FIX  mask patterns: mask_patterns[1] "(unclosed": missing )'), line)
+        self.config.write_text(json.dumps({"mask_patterns": ["internal-[0-9]+"]}))
+        self.assertIn(f"ok   mask patterns: the built-in ones and 1 from {self.config}", self.cli("doctor").stdout)
+
     def test_doctor_names_the_fix_for_each_contract_state(self) -> None:
         agents = self.home / "AGENTS.md"
         self.assertEqual(self.cli("contract", "--write").returncode, 0)

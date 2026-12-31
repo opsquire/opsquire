@@ -84,6 +84,10 @@ class ConsoleTest(OpsTestCase):
         kinds = [s["kind"] for s in state["tasks"][tid]["suggestions"]]
         self.assertEqual(kinds, ["no-result", "rerun-heavy"])
         self.assertEqual(state["threads"][0]["state"], "done")
+        gone = self.cli("close", tid, "--outcome", "abandoned", "--note", "will not happen")
+        self.assertEqual((gone.returncode, gone.stderr), (0, ""))
+        state = json.loads(self.cli("threads", "--json").stdout)
+        self.assertEqual([s["kind"] for s in state["tasks"][tid]["suggestions"]], ["rerun-heavy"])
         old = self.new("old", "print('x')\n").name
         meta = json.loads((self.home / f"tasks/{old[:4]}-{old[4:6]}/{old}/meta.json").read_text())
         meta["created"] = "2026-01-01T00:00:00.000Z"
@@ -205,6 +209,7 @@ class ConsoleTest(OpsTestCase):
         self.assertEqual(self.cli("run", tid).returncode, 0)
         (self.home / f"tasks/{tid[:4]}-{tid[4:6]}/{tid}/design.md").write_text("# d\n")
         port = free_port()
+        del self.env["OPSQUIRE_AUTHOR"]
         proc = self.ui_process(port)
         try:
             self.assertIn(f"http://127.0.0.1:{port}/", proc.stdout.readline() if proc.stdout else "")
@@ -243,6 +248,7 @@ class ConsoleTest(OpsTestCase):
             self.assertEqual(
                 (resp.status, closed["outcome"]["state"], closed["outcome"]["run"]), (200, "partial", run_id)
             )
+            self.assertEqual(closed["outcome"]["closed_by"], "opsquire ui", "a console with no author names itself")
             self.assertTrue(any("Result" in n for n in closed["notes"]), closed)
             conn.request(
                 "POST",
@@ -260,6 +266,15 @@ class ConsoleTest(OpsTestCase):
             resp = conn.getresponse()
             self.assertEqual(resp.status, 400)
             self.assertIn("nothing waits", json.loads(resp.read())["error"], "an ended task keeps how it ended")
+            for note, want in (("", 400), ("the host still needs it", 200)):
+                body = json.dumps({"task": tid, "note": note})
+                conn.request("POST", "/api/reopen", body, {"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                reopened = json.loads(resp.read())
+                self.assertEqual(resp.status, want, reopened)
+            self.assertEqual(reopened["reopened"]["was"]["outcome"]["state"], "partial")
+            self.assertEqual(reopened["reopened"]["by"], "opsquire ui")
+            self.assertNotEqual(json.loads(self.cli("show", tid, "--json").stdout)["status"], "partial")
             stream = self.http(port, 10)
             stream.request("GET", "/api/stream")
             sresp = stream.getresponse()
@@ -952,6 +967,48 @@ class ConsoleTest(OpsTestCase):
             self.assertEqual(list(patch["changed"]["tasks"]), [next(t for t in full["tasks"] if "one" in t)])
             self.assertEqual(len(patch["changed"]["runs"]), 1)
             self.assertEqual(get("not-a-version")[0]["kind"], "full")
+        finally:
+            ui.send_signal(signal.SIGINT)
+            ui.wait(20)
+
+    def test_a_console_started_as_a_background_job_still_stops_on_ctrl_c(self) -> None:
+        proc = self.ui_process(free_port(), sigint_ignored=True)
+        self.assertIn("Ctrl-C stops", proc.stdout.readline() if proc.stdout else "")
+        self.stop_ui(proc)
+
+    def test_a_hold_whose_until_passes_leaves_the_console_without_any_other_change(self) -> None:
+        tid = self.new("timed", "print(1)\n").name
+        self.assertEqual(self.cli("lint", tid).returncode, 0)
+        until = (dt.datetime.now(dt.UTC) + dt.timedelta(seconds=3)).isoformat()
+        self.assertEqual(self.cli("hold", tid, "--why", "after lunch", "--until", until).returncode, 0)
+        port = str(free_port())
+        ui = subprocess.Popen(
+            [*CLI, "ui", "--port", port], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+        def get(since: str = "") -> dict[str, Any]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/state" + (f"?since={since}" if since else ""),
+                headers={"X-Opsquire-Token": UI_TOKEN},
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                body: dict[str, Any] = json.loads(r.read())
+                return body
+
+        try:
+            for _ in range(80):
+                with contextlib.suppress(OSError):
+                    full = get()
+                    break
+                time.sleep(0.25)
+            self.assertIn("held", full["tasks"][tid])
+            for _ in range(40):
+                patch = get(full["version"])
+                if patch["kind"] != "same":
+                    break
+                time.sleep(0.25)
+            self.assertEqual(patch["kind"], "patch", "the hold's end is a change by itself")
+            self.assertNotIn("held", patch["changed"]["tasks"][tid])
         finally:
             ui.send_signal(signal.SIGINT)
             ui.wait(20)

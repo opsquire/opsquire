@@ -521,6 +521,13 @@ class LifecycleTest(OpsTestCase):
         self.assertEqual(since_arg("2026-11-01T04:00", at), "2026-11-01T04:00")
         with self.assertRaises(OpsquireError):
             since_arg("yesterday", at)
+        for out_of_range in ("24:00", "9:60", "9:60Z", "2026-13-01", "2026-02-30"):
+            with self.assertRaises(OpsquireError, msg=out_of_range):
+                since_arg(out_of_range, at)
+        self.assertEqual(since_arg("0:00", at), "2026-11-05T00:00:00.000Z")
+        self.assertEqual(since_arg("23:59", at), "2026-11-05T23:59:00.000Z")
+        self.assertEqual(since_arg("23:59Z", at), "2026-11-05T23:59:00.000Z")
+        self.assertEqual(since_arg("2028-02-29", at), "2028-02-29T00:00:00.000Z")
         ny = "America/New_York"
         self.assertEqual(since_arg(None, at, ny), "2026-11-05T05:00:00.000Z", "midnight in New York")
         self.assertEqual(since_arg("9:05", at, ny), "2026-11-05T14:05:00.000Z")
@@ -528,6 +535,13 @@ class LifecycleTest(OpsTestCase):
         self.assertEqual(since_arg("2026-07-01", at, ny), "2026-07-01T04:00:00.000Z", "summer time")
         late = dt.datetime(2026, 11, 6, 2, 0, tzinfo=dt.UTC)
         self.assertEqual(since_arg(None, late, ny), "2026-11-05T05:00:00.000Z", "still the 5th in New York")
+
+    def test_an_out_of_range_since_says_which_forms_it_takes(self) -> None:
+        for cmd, since in (("runs", "25:00"), ("milestones", "2026-02-30")):
+            r = self.cli(cmd, "--since", since)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertTrue(r.stderr.startswith("opsquire: --since"), r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
 
     def test_handover_puts_a_reused_task_in_the_inbox_until_it_runs(self) -> None:
         folder = self.new("count", "print(1)\n")

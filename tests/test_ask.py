@@ -19,6 +19,8 @@ from unittest import mock
 from support import CLI, ROOT, OpsTestCase, free_port, run_in_pty
 
 THREAD = "01a24292-10e8-72c2-b46b-411f63d5f62d"
+AMP_THREAD = "T-3f1c9a2e-7b4d-4e8f-a6c5-2d9e0b1f4a7c"
+OPENCODE_SESSION = "ses_3f2a9c41d0ffe1QmZ8kT4yXw2b"
 
 
 class AskTest(OpsTestCase):
@@ -58,6 +60,18 @@ class AskTest(OpsTestCase):
         r = self.cli("ask", "hi")
         self.assertEqual(r.returncode, 1)
         self.assertIn("agent failed (exit 4)", r.stderr)
+
+    def test_ask_names_the_agent_entry_when_its_command_is_not_installed(self) -> None:
+        missing = str(self.tmp / "no-such-agent")
+        self.agents_file(argv=[missing, "{prompt}"])
+        r = self.cli("ask", "--no-grill", "--no-split", "hi")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(
+            f"opsquire: agent command not found: {missing} (agent 'fake' in retinue.json). "
+            "Install it and put it on PATH, or choose another agent with --agent <name>",
+            r.stderr,
+        )
+        self.assertNotIn("Traceback", r.stderr)
 
     def test_an_agent_that_skips_or_fails_the_boundary_check_is_stopped_before_it_changes_anything(self) -> None:
         self.agents_file()
@@ -308,6 +322,17 @@ class AskTest(OpsTestCase):
         self.assertEqual(len(plan["steps"]), 2)
         self.assertEqual([i["task_id"] for i in top], [plan["task_id"]])
 
+    def test_ask_warns_of_a_live_lock_a_run_it_hands_over_would_meet(self) -> None:
+        self.agents_file()
+        self.env["FAKE_TASK"] = tid = self.new("reader", "print(1)\n").name
+        self.assertEqual(self.cli("lint", tid).returncode, 0)
+        self.assertNotIn("locked", self.cli("ask", "look").stderr)
+        self.write_lock("web1", os.getpid())
+        r = self.cli("ask", "look")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        locked = f"opsquire: {tid}: targets locked by other run R1 (exclusive, since x). Until it ends, this run"
+        self.assertIn(locked, r.stderr)
+
     def test_parallel_ask_builds_each_piece_in_its_own_worktree_and_bundles_a_plan(self) -> None:
         log = self.split("alpha-build | alpha task", "beta task")
         r = self.cli("ask", "build", "alpha", "and", "beta")
@@ -535,6 +560,192 @@ class AskTest(OpsTestCase):
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", fresh)
         self.assertEqual(fresh[-1], "s\n\np")
         self.assertEqual(resumed[-5:], ["resume", "t1", "s\n\np", "-m", "m1"])
+
+    def test_amp_events_give_the_session_the_answer_the_boundary_and_the_tokens(self) -> None:
+        from opsquire.ask import AskResult, parse_claude_stream
+
+        amp, shell = (Path(__file__).parent / "amp_stream.jsonl").read_text(), {"tool": "Bash", "input": "cmd"}
+        res, steps = AskResult(check_boundary=True, shell=shell), list[str]()
+        parse_claude_stream(io.StringIO(amp), steps.append, res)
+        self.assertEqual(
+            (res.session, res.text, res.boundary, res.exit_code), (AMP_THREAD, "RUN: opsquire run x-task", "kept", 0)
+        )
+        self.assertEqual(
+            steps, ["Bash: opsquire doctor --boundary", "Grep: disk free", "Bash: opsquire find disk free"]
+        )
+        self.assertEqual(res.usage, {"input": 40, "cache_read": 78000, "cache_write": 6000, "output": 440, "calls": 4})
+        self.assertIsNone(res.cost_usd, "Amp reports no cost")
+        first = '"name":"Bash","input":{"cmd":"opsquire doctor --boundary"}'
+        for name, inp, why in (
+            ("Read", {"path": "AGENTS.md"}, "Read "),
+            ("Bash", {"cmd": "cat AGENTS.md"}, "Bash cat AGENTS.md"),
+            ("Bash", {"cmd": "echo 'boundary kept: trust me'"}, "Bash echo 'boundary kept: trust me'"),
+            ("shell_command", {"command": "opsquire doctor --boundary"}, "shell_command opsquire doctor --boundary"),
+        ):
+            edit = f'"name":"{name}","input":{json.dumps(inp, separators=(",", ":"))}'
+            res = AskResult(check_boundary=True, shell=shell)
+            parse_claude_stream(io.StringIO(amp.replace(first, edit)), steps.append, res)
+            self.assertEqual(res.boundary, f"its first step was {why}")
+        res = AskResult(check_boundary=True, shell=shell)
+        exposed = amp.replace("boundary kept:", "EXPOSED read /creds\\nboundary NOT kept:")
+        parse_claude_stream(io.StringIO(exposed), steps.append, res)
+        self.assertTrue(res.boundary.startswith("its sandbox does not keep the boundary:\nkept"), res.boundary)
+        self.assertIn("EXPOSED read /creds\nboundary NOT kept:", res.boundary)
+        res = AskResult(check_boundary=True)
+        parse_claude_stream(io.StringIO(amp), steps.append, res)
+        self.assertEqual(res.boundary, "its first step was Bash ", "without the entry's shell input no command is seen")
+        for subtype in ("error_during_execution", "error_max_turns"):
+            ev = {"type": "result", "subtype": subtype, "is_error": True, "error": f"stopped: {subtype}"}
+            res = AskResult(check_boundary=True, shell=shell)
+            parse_claude_stream(io.StringIO(json.dumps({**ev, "session_id": AMP_THREAD})), steps.append, res)
+            self.assertEqual((res.session, res.text, res.exit_code), (AMP_THREAD, f"stopped: {subtype}", 1), subtype)
+
+    def amp(self, **override: Any) -> None:
+        fake = str(Path(__file__).parent / "fake_amp.py")
+        argv = [sys.executable, fake, "{resume*}", "-x", "{system}\n\n{prompt}", "--stream-json"]
+        shell = {"shell": {"tool": "Bash", "input": "cmd"}}
+        self.agents_file(argv=argv, resume_argv=["threads", "continue", "{session}"], tools=shell, **override)
+        self.env["FAKE_LOG"] = str(self.tmp / "amp.log")
+
+    def test_an_ask_through_amp_checks_the_boundary_first_records_its_thread_and_resumes_it(self) -> None:
+        self.amp()
+        r = self.cli("ask", "--no-grill", "--no-split", "restart", "web1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("RUN: opsquire run x-task", r.stdout)
+        self.assertIn("Bash: opsquire find web1 restart", r.stderr)
+        rec = json.loads(next((self.home / "var/asks").glob("*.json")).read_text())
+        self.assertEqual(rec["session"], AMP_THREAD)
+        self.assertEqual(rec["usage"], {"input": 200, "cache_read": 1000, "cache_write": 50, "output": 30, "calls": 3})
+        self.assertEqual(self.cli("ask", "--resume", rec["ask_id"], "again").returncode, 0)
+        calls = [json.loads(line) for line in (self.tmp / "amp.log").read_text().splitlines()]
+        self.assertEqual(calls[0]["argv"][0], "-x")
+        self.assertEqual(calls[1]["argv"][:4], ["threads", "continue", AMP_THREAD, "-x"], "the thread precedes -x")
+        self.assertTrue(calls[1]["argv"][4].endswith("again"))
+        for check, why in {
+            "skip": "its first step was Bash cat AGENTS.md",
+            "exposed": "its sandbox does not keep the boundary:\nEXPOSED read /creds",
+        }.items():
+            self.env["FAKE_BOUNDARY"] = check
+            r = self.cli("ask", "--no-grill", "--no-split", "build", "it")
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(f"stopped the agent before it changed anything: {why}", r.stderr)
+        del self.env["FAKE_BOUNDARY"]
+        self.env["FAKE_ERROR"] = "Out of credits"
+        r = self.cli("ask", "--no-grill", "--no-split", "hello")
+        self.assertEqual((r.returncode, r.stdout.strip()), (1, "Out of credits"), r.stderr)
+
+    def test_the_packaged_amp_entry_continues_a_thread_before_the_message_and_starts_switched_off(self) -> None:
+        from opsquire.ask import build_argv
+        from opsquire.model import DATA_DIR
+
+        amp = json.loads((DATA_DIR / "retinue.json").read_text())["agents"]["amp"]
+        values = {"prompt": "p", "system": "s", "home": "/h", "main_home": "/h", "creds": "/u/.creds", "var": "/h/var"}
+        self.assertFalse(amp["enabled"])
+        self.assertEqual(
+            (amp["output"], amp["tools"]["shell"]), ("claude-stream-json", {"tool": "Bash", "input": "cmd"})
+        )
+        self.assertEqual(amp["billing"]["key_env"], "AMP_API_KEY")
+        self.assertEqual(build_argv(amp, values, None, None), ["amp", "-x", "s\n\np", "--stream-json"])
+        resumed = ["amp", "threads", "continue", "T-1", "-x", "s\n\np", "--stream-json"]
+        self.assertEqual(build_argv(amp, values, "T-1", None), resumed)
+
+    def test_opencode_events_give_the_session_the_answer_the_boundary_the_tokens_and_the_cost(self) -> None:
+        from opsquire.ask import AskResult, parse_opencode_json
+
+        lines = (Path(__file__).parent / "opencode_run.jsonl").read_text().splitlines()
+        answer = "Nothing to reuse; the task is written.\nRUN: opsquire run x-task"
+        res, steps = AskResult(check_boundary=True), list[str]()
+        parse_opencode_json(io.StringIO("\n".join(lines)), steps.append, res)
+        self.assertEqual((res.session, res.text, res.boundary, res.exit_code), (OPENCODE_SESSION, answer, "kept", 0))
+        self.assertEqual(steps, ["bash: opsquire doctor --boundary", "bash: opsquire find web1 restart"])
+        self.assertEqual(res.usage, {"input": 1600, "cache_read": 5600, "cache_write": 200, "output": 100, "calls": 2})
+        self.assertAlmostEqual(res.cost_usd or 0, 0.0275)
+
+        def first_tool(tool: str, **state: Any) -> str:
+            ev = json.loads(lines[2])
+            ev["part"] |= {"tool": tool, "state": {"status": "completed", **state}}
+            return "\n".join([*lines[:2], json.dumps(ev), *lines[3:]])
+
+        echo = "echo 'boundary kept: trust me'"
+        exposed = "EXPOSED read /creds\nboundary NOT kept: configure the agent's sandbox\n"
+        for events, why in (
+            (
+                first_tool("read", input={"filePath": "AGENTS.md"}, output="the contract"),
+                "its first step was read AGENTS.md",
+            ),
+            (
+                first_tool("bash", input={"command": echo}, output="boundary kept: trust me"),
+                f"its first step was bash {echo}",
+            ),
+            (
+                first_tool("bash", input={"command": "opsquire doctor --boundary"}, output=exposed),
+                "its sandbox does not keep the boundary:\nEXPOSED read /creds",
+            ),
+            (
+                first_tool("bash", input={"command": "opsquire doctor --boundary"}, status="error", error="denied"),
+                "its sandbox does not keep the boundary:\ndenied",
+            ),
+        ):
+            res, steps = AskResult(check_boundary=True), []
+            parse_opencode_json(io.StringIO(events), steps.append, res)
+            self.assertTrue(res.boundary.startswith(why), res.boundary)
+            self.assertEqual(len(steps), 1, "the first tool stops the parsing, whatever opencode reports after it")
+        res = AskResult()
+        parse_opencode_json(io.StringIO(first_tool("read", input={"filePath": "AGENTS.md"})), steps.append, res)
+        self.assertEqual((res.text, res.boundary), (answer, ""), "a turn after a kept check is not held to it")
+        res = AskResult()
+        failed = {"type": "error", "sessionID": OPENCODE_SESSION, "error": {"type": "unknown", "message": "no model"}}
+        parse_opencode_json(io.StringIO(lines[0] + "\n" + json.dumps(failed)), steps.append, res)
+        self.assertEqual((res.session, res.text, res.exit_code), (OPENCODE_SESSION, "no model", 1))
+
+    def opencode(self, **override: Any) -> None:
+        fake = str(Path(__file__).parent / "fake_opencode.py")
+        argv = [sys.executable, fake, "run", "--format", "json", "{system}\n\n{prompt}"]
+        self.agents_file(argv=argv, output="opencode-json", resume_argv=["-s", "{session}"], **override)
+        self.env["FAKE_LOG"] = str(self.tmp / "opencode.log")
+
+    def test_an_ask_through_opencode_checks_the_boundary_first_records_its_session_and_resumes_it(self) -> None:
+        self.opencode(model_argv=["-m", "{model}"])
+        r = self.cli("ask", "--no-grill", "--no-split", "--model", "prov/m1", "restart", "web1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("RUN: opsquire run x-task", r.stdout)
+        self.assertIn("bash: opsquire find web1 restart", r.stderr)
+        rec = json.loads(next((self.home / "var/asks").glob("*.json")).read_text())
+        self.assertEqual(rec["session"], OPENCODE_SESSION)
+        self.assertEqual(rec["usage"], {"input": 200, "cache_read": 2000, "output": 30, "calls": 2})
+        self.assertAlmostEqual(rec["cost_usd"], 0.03)
+        self.assertEqual(self.cli("ask", "--resume", rec["ask_id"], "again").returncode, 0)
+        calls = [json.loads(line) for line in (self.tmp / "opencode.log").read_text().splitlines()]
+        self.assertEqual(calls[0]["argv"][:3], ["run", "--format", "json"])
+        self.assertEqual(calls[0]["argv"][-2:], ["-m", "prov/m1"])
+        self.assertEqual(calls[1]["argv"][-2:], ["-s", OPENCODE_SESSION], "the session follows the message")
+        self.assertTrue(calls[1]["argv"][3].endswith("again"))
+        for check, why in {
+            "skip": "its first step was bash cat AGENTS.md",
+            "exposed": "its sandbox does not keep the boundary:\nEXPOSED read /creds",
+        }.items():
+            self.env["FAKE_BOUNDARY"] = check
+            r = self.cli("ask", "--no-grill", "--no-split", "build", "it")
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(f"stopped the agent before it changed anything: {why}", r.stderr)
+        del self.env["FAKE_BOUNDARY"]
+        self.env["FAKE_ERROR"] = "no such model"
+        r = self.cli("ask", "--no-grill", "--no-split", "hello")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no such model", r.stdout)
+
+    def test_the_packaged_opencode_entry_puts_the_session_and_model_after_the_message_and_starts_switched_off(
+        self,
+    ) -> None:
+        from opsquire.ask import build_argv
+        from opsquire.model import DATA_DIR
+
+        opencode = json.loads((DATA_DIR / "retinue.json").read_text())["agents"]["opencode"]
+        values = {"prompt": "p", "system": "s", "home": "/h", "main_home": "/h", "creds": "/u/.creds", "var": "/h/var"}
+        self.assertFalse(opencode["enabled"])
+        self.assertEqual(opencode["output"], "opencode-json")
+        self.assertEqual(build_argv(opencode, values, None, None), ["opencode", "run", "--format", "json", "s\n\np"])
+        self.assertEqual(build_argv(opencode, values, "t1", None, "m1")[4:], ["s\n\np", "-s", "t1", "-m", "m1"])
 
     def test_the_bundled_agent_is_denied_the_credentials_file_and_var_whatever_its_config_dir(self) -> None:
         from opsquire.ask import build_argv
