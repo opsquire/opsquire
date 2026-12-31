@@ -654,8 +654,10 @@ class PlanTest(OpsTestCase):
             self.skipTest("root writes through read-only modes")
         change = self.new("change", "print(1)\n", "--changes-prod", "--rollback", "undo")
         runs = self.home / "var/runs" / change.name
+        (change / "runs.txt").write_text(str(runs))
         (change / "main.py").write_text(
-            f"import os\n\nimport opsquire_helpers as sq\n\nif sq.APPLY:\n    os.chmod({str(runs)!r}, 0o500)\n"
+            "import os\nfrom pathlib import Path\n\nimport opsquire_helpers as sq\n\n"
+            'if sq.APPLY:\n    os.chmod(Path(__file__).with_name("runs.txt").read_text(), 0o500)\n'
         )
         plan = self.make_plan(change)
         self.assertEqual(self.cli("run", plan.name).returncode, 0)
