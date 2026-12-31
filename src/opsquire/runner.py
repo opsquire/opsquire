@@ -19,7 +19,7 @@ from typing import IO, Any
 
 from . import codeview, handover, ledger, locks, policy, store
 from .creds import Redactor, Secrets
-from .lint import lint_task, save_lint
+from .lint import LintResult, lint_task, save_lint
 from .model import (
     HELPERS_DIR,
     NOT_STARTED,
@@ -37,14 +37,19 @@ from .model import (
     decision,
     decision_text,
     group_mode,
+    home_at,
     home_dir,
     host_name,
     iso,
+    left_running,
+    load_task,
     pid_namespace,
     proc_start,
     run_alive,
+    run_credentials,
     run_origin,
     runs_dir,
+    script_of,
     undeclared_generals,
     user_name,
     write_json,
@@ -58,7 +63,9 @@ PROGRESS_WRITE_S = 2.0
 SCRIPT_EVENTS = {"step", "target", "result", "warn", "error", "confirm", "data", "progress", "saved", "input"}
 INPUT_ENV = ("OPSQUIRE_INPUTS_SAVE", "OPSQUIRE_INPUTS", "OPSQUIRE_INPUTS_FROM")
 TARGET_STATUSES = {"ok", "failed", "skipped", "unchanged"}
-EXIT_CODES = {"ok": 0, "failed": 1, "partial": 1, "blocked": 2, "aborted": 3, "interrupted": 130}
+RECORD_KEYS = {"ts", "seq", "run_id", "src"}
+EXIT_CODES = {"ok": 0, "failed": 1, "partial": 1, "timed_out": 1, "blocked": 2, "aborted": 3, "interrupted": 130}
+TIMEOUT_GRACE_S = 10.0
 
 
 def style(text: str, code: str, stream: IO[str]) -> str:
@@ -117,6 +124,9 @@ class Run:
         self.modes: dict[str, int] = {}
         self.task = task
         self.meta = meta
+        source = Path(frozen["root"]) if frozen else home_dir()
+        self.script = script_of(meta, source)
+        self.credentials = run_credentials(meta, source)
         self.mode = mode
         self.args = args
         self.break_lock = break_lock
@@ -141,6 +151,9 @@ class Run:
         self.declined = False
         self.confirms = 0
         self.interrupted = False
+        self.timed_out = False
+        self.logged = 0
+        self.output_truncated = False
         self.reached = ""
         self.lock_info: dict[str, Any] = {
             "mode": plan_lock if plan_lock is not None else locks.run_lock(mode, meta.lock),
@@ -159,7 +172,7 @@ class Run:
         self.progress: dict[str, Any] | None = None
         self.progress_written = 0.0
 
-    def event(self, event: str, msg: str = "", level: str = "info", src: str = "runner", **extra: Any) -> None:
+    def event(self, event: str, msg: str = "", /, level: str = "info", src: str = "runner", **extra: Any) -> None:
         self.seq += 1
         self.counts["events"] += 1
         if level in ("warn", "error"):
@@ -174,7 +187,11 @@ class Run:
         }
         rec["msg"] = self.redact(msg)
         for k, v in extra.items():
-            rec[k] = json.loads(self.redact(json.dumps(v)))
+            masked = self.redact(json.dumps(v))
+            try:
+                rec[k] = json.loads(masked)
+            except ValueError:  # a mask pattern cut across the JSON's quoting: keep the masked text
+                rec[k] = masked
         if self.events_f:
             self.events_f.write(json.dumps(rec) + "\n")
             self.events_f.flush()
@@ -188,11 +205,24 @@ class Run:
             sys.stderr.flush()
 
     def line(self, stream: str, text: str, echo: IO[str] | None) -> None:
-        text = self.redact(text)
+        cap = self.meta.max_output_mb
+        if stream in ("out", "err") and cap and self.logged > cap * 1024 * 1024:
+            if not self.output_truncated:
+                self.output_truncated = True
+                self.event(
+                    "output_truncated",
+                    f"output.log passed max_output_mb ({cap:g} MB) at {self.logged} bytes: further script output is"
+                    " dropped",
+                    level="warn",
+                )
+            return
+        text = self.redact(text, stream if stream in ("out", "err") else "")
         ts = iso(self.clock.now())
         if self.output_f:
-            self.output_f.write(f"{ts} {stream:<3} | {text}\n")
+            entry = f"{ts} {stream:<3} | {text}\n"
+            self.output_f.write(entry)
             self.output_f.flush()
+            self.logged += len(entry.encode())
         if echo:
             self.bar.suspend()
             echo.write(f"{text}\n" if stream != "run" else style(f"{ts} run | {text}", "2", echo) + "\n")
@@ -214,6 +244,7 @@ class Run:
             self.wait_for_operator(msg, stream)
             return
         level = str(data.pop("level", "error" if kind == "error" else "warn" if kind == "warn" else "info"))
+        data = {(f"{k}_" if k in RECORD_KEYS else k): v for k, v in data.items()}
         if kind not in SCRIPT_EVENTS:
             self.event("warn", f"unknown script event {kind!r}", level="warn")
             return
@@ -301,7 +332,14 @@ class Run:
 
     @property
     def entry_file(self) -> str:
-        return self.meta.verify if self.mode == "verify" and self.meta.verify else self.meta.entry
+        """The script this run executes, as its record names it: a file of the task's folder, or the general script's
+        that a code-free task runs, from the home."""
+        source = self.script or self.meta
+        name = source.verify if self.mode == "verify" and source.verify else source.entry
+        return f"general/{source.id}/{name}" if self.script else name
+
+    def entry_path(self) -> Path:
+        return (self.code_root() if self.script else self.code_folder()) / self.entry_file
 
     def write_record(self, status: str, exit_code: int | None) -> None:
         ended = self.clock.now() if status != "running" else None
@@ -332,7 +370,8 @@ class Run:
             "argv": self.args,
             "handed_by": self.handed_by,
             "entry": self.entry_file,
-            "interpreter": self.meta.command(self.code_folder() / self.entry_file)[0],
+            "script": {"id": self.script.id, "args": self.meta.args or []} if self.script else None,
+            "interpreter": self.meta.command(self.entry_path())[0],
             "exit_code": exit_code,
             "task_hash": self.code_hash(),
             "files": self.code_files(),
@@ -342,9 +381,11 @@ class Run:
             "lock": self.lock_info,
             "tests": self.tests,
             "plan_run": self.plan_run,
-            "credentials_used": sorted(self.meta.credentials),
+            "credentials_used": sorted(self.credentials),
             "redactions": self.redact.count,
             "counts": self.counts,
+            "limits": self.meta.limits or None,
+            "output_truncated": self.output_truncated,
             "results": self.results,
             "inputs": self.inputs if self.inputs["saved"] or self.inputs["used"] else None,
             "usage": self.usage,
@@ -409,6 +450,16 @@ class Run:
     def code_hash(self) -> str:
         return files_hash(self.code_files())
 
+    def lint_copy(self) -> LintResult:
+        """Lint and test the files this run executes, in its private copy: an edit to the task or to a general script
+        it uses while the checks run (another agent at work) belongs to the next run. The report names the files where
+        their author finds them."""
+        live = home_dir()
+        with home_at(self.code_root()) as copy:
+            result = lint_task(load_task(copy / self.task.folder.relative_to(live)))
+        result.output = result.output.replace(str(copy), str(live))
+        return result
+
     def input_env(self) -> dict[str, str]:
         """Where the script keeps inputs for the apply a dry run unlocks (`sq.save`), and, for an apply that dry run
         covers (same scripts and arguments, see check_dry), where it finds them (`sq.load`)."""
@@ -461,6 +512,11 @@ class Run:
         store.working_copy(snap, self.code_root(), self.modes)
 
     def execute(self) -> int:
+        if self.meta.script and self.script is None:
+            raise OpsquireError(
+                f"{self.task.id} runs general/{self.meta.script}, which has no valid meta.json: "
+                f"`opsquire lint {self.meta.script}` says what to fix"
+            )
         try:
             self.dir.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
@@ -523,15 +579,18 @@ class Run:
                     f"its scripts name general scripts that no `uses` lists: {', '.join(extra)}. Add them to `uses` "
                     "in meta.json, so the run brings them and lint and the dry run cover them"
                 )
+            links = ", ".join(str(p) for p in self.task.links())
+            if links:
+                return self.blocked(f"symlinks are never task files (copy the file in instead): {links}")
         self.snapshot()
         try:
-            secrets = Secrets(required=bool(self.meta.credentials))
+            secrets = Secrets(required=bool(self.credentials))
         except OpsquireError as e:
             return self.blocked(str(e))
         self.redact = secrets.redactor()
         if secrets.note:
             self.event("warn", secrets.note, level="warn")
-        env_creds, missing = secrets.resolve(self.meta.credentials)
+        env_creds, missing = secrets.resolve(self.credentials)
         if missing:
             return self.blocked("missing credential keys in ~/.creds: " + ", ".join(missing))
         from .schedule import verify_digest
@@ -543,17 +602,15 @@ class Run:
             self.event("frozen", f"runs the files pre-run {self.frozen.get('run_id')} linted and ran")
         else:
             self.event("lint", "checking script versions with ruff/mypy/shellcheck")
-            result = lint_task(self.task)
+            result = self.lint_copy()
             save_lint(self.task, result)
             self.tests = result.tests
             if not result.ok:
                 self.line("run", result.output, echo=sys.stderr)
                 return self.blocked("lint or tests failed on the exact files being run")
-            if self.task.content_hash() != result.content_hash or self.code_hash() != result.content_hash:
-                return self.blocked("files changed while linting")
             bad = verify_digest(self.code_root(), self.code_files())
-            if bad:
-                return self.blocked(f"the run's copy of {', '.join(bad)} does not match its snapshot")
+            if bad or self.code_hash() != result.content_hash:
+                return self.blocked(f"the run's copy of {', '.join(bad) or 'its files'} does not match its snapshot")
         refusal = self.check_policy()
         if refusal:
             return self.blocked(refusal)
@@ -732,8 +789,8 @@ class Run:
             shutil.rmtree(sync_dir, ignore_errors=True)
 
     def _spawn_with_sync(self, env_creds: dict[str, str], sync_path: str) -> int:
-        entry = self.code_folder() / self.entry_file
-        cmd = [*self.meta.command(entry), str(entry), *self.args]
+        entry = self.entry_path()
+        cmd = [*self.meta.command(entry), str(entry), *(self.meta.args or []), *self.args]
         env = {
             **{k: v for k, v in os.environ.items() if k not in INPUT_ENV},
             **env_creds,
@@ -776,6 +833,9 @@ class Run:
         ]
         for t in threads:
             t.start()
+        gone = threading.Event()
+        if self.meta.timeout_s:
+            threading.Thread(target=self.stop_when_late, args=(self.meta.timeout_s, gone, lines), daemon=True).start()
 
         def on_signal(signum: int, _frame: FrameType | None) -> None:
             if self.interrupted and proc.poll() is None:
@@ -791,6 +851,12 @@ class Run:
                 name, text = lines.get()
                 if text is None:
                     open_streams -= 1
+                elif name == "limit":
+                    self.event(
+                        "timed_out",
+                        f"ran past timeout_s ({self.meta.timeout_s:g}s): {text} to the script and what it started",
+                        level="warn",
+                    )
                 elif text.startswith(OPSQUIRE_PREFIX):
                     self.handle_script_event(text[len(OPSQUIRE_PREFIX) :], name)
                 else:
@@ -802,6 +868,7 @@ class Run:
             except ChildProcessError:
                 code = proc.wait()
         finally:
+            gone.set()
             self.bar.close()
             for s, h in previous.items():
                 signal.signal(s, h)
@@ -810,6 +877,10 @@ class Run:
             self.sync_w = -1
 
         status = self.classify(code)
+        if status == "timed_out":
+            self.last_error = f"timed out after {self.meta.timeout_s:g}s (timeout_s)" + (
+                f"; it had reached: {self.reached}" if self.reached else ""
+            )
         if self.waiting and not self.last_error:
             self.last_error = f"stopped while waiting for the operator to answer: {self.waiting['question']}"
         if status == "interrupted" and not self.last_error:
@@ -823,7 +894,23 @@ class Run:
         self.verdict(status)
         return EXIT_CODES[status]
 
+    def stop_when_late(self, limit: float, gone: threading.Event, lines: queue.Queue[tuple[str, str | None]]) -> None:
+        """Past timeout_s, the script and every process carrying its run's ids get SIGINT as from Ctrl-C, then SIGTERM,
+        then SIGKILL, TIMEOUT_GRACE_S apart, until the script is gone."""
+        if gone.wait(limit):
+            return
+        self.timed_out = True
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+            lines.put(("limit", sig.name))
+            for pid in left_running(self.dir):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, sig)
+            if gone.wait(TIMEOUT_GRACE_S):
+                return
+
     def classify(self, code: int) -> str:
+        if self.timed_out:
+            return "timed_out"
         if self.interrupted or code < 0 or code == EXIT_CODES["interrupted"]:
             return "interrupted"
         if self.declined:
@@ -840,6 +927,17 @@ class Run:
         return "ok"
 
 
+def refuse_retired(task: Task, meta: Meta) -> None:
+    if meta.archived:
+        raise OpsquireError(
+            f"{task.id} is archived (historical record, not runnable); see archived.note in its meta.json"
+        )
+    if meta.superseded_by or meta.abandoned_reason:
+        d = decision(task.raw)
+        said = decision_text(task.id, d) if d else f"{task.id} is superseded or abandoned"
+        raise OpsquireError(f'{said}; `opsquire reopen {task.id} --note "why"` if it must run after all')
+
+
 def run_task(
     task: Task,
     apply: bool,
@@ -852,22 +950,20 @@ def run_task(
     if task.meta is None:
         raise OpsquireError(f"{task.id} has invalid meta.json:\n  " + "\n  ".join(task.errors))
     if task.kind == "general":
-        raise OpsquireError("general scripts are not run directly; create a task that calls it")
+        fix = "create a task that calls it"
+        if task.meta.runnable:
+            fix = "create a task that runs it: "
+            fix += f'`opsquire new <area> <name> --purpose "..." --script {task.id} -- <arguments>`'
+        raise OpsquireError(f"general scripts are not run directly; {fix}")
     if task.kind == "plan":
         raise OpsquireError("plans run through opsquire run, not run_task")
-    if task.meta.archived:
-        raise OpsquireError(
-            f"{task.id} is archived (historical record, not runnable); see archived.note in its meta.json"
-        )
-    if task.meta.superseded_by or task.meta.abandoned_reason:
-        d = decision(task.raw)
-        said = decision_text(task.id, d) if d else f"{task.id} is superseded or abandoned"
-        raise OpsquireError(f'{said}; `opsquire reopen {task.id} --note "why"` if it must run after all')
+    refuse_retired(task, task.meta)
     meta = task.meta
     if apply and not meta.changes_prod:
         raise OpsquireError(f"{task.id} is read-only (changes_prod is false); run it without --apply")
     if verify and not meta.verify:
-        raise OpsquireError(f"{task.id} has no verify check (meta.json `verify`); add verify.py or verify.sh")
+        fix = f"set it to the one general/{meta.script} declares" if meta.script else "add verify.py or verify.sh"
+        raise OpsquireError(f"{task.id} has no verify check (meta.json `verify`); {fix}")
     mode = "verify" if verify else "apply" if apply else meta.modes[0]
     return Run(task, meta, mode, args, break_lock, skip_dry=skip_dry, wait=wait).execute()
 

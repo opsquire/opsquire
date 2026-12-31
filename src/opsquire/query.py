@@ -510,13 +510,21 @@ def task_entry(folder: str, threads: dict[str, Any], drop: frozenset[str]) -> di
         "offboarded": is_offboarded(task.folder),
         "thread": thread,
         "rated": [len(rated), sum(1 for r in rated if r.get("status") == "ok")],
-        "runs": [[str(r.get(k) or "") for k in RUN_FIELDS] + [r.get("duration_s"), r.get("argv") or []] for r in rated],
+        "runs": [[str(r.get(k) or "") for k in RUN_FIELDS] + [r.get("duration_s"), ran_with(r)] for r in rated],
         "usage": script_usage(folder, str(raw.get("entry") or "")) if task.kind == "general" else "",
         "words": dict(sorted(masks.items())),
     }
 
 
 RUN_FIELDS = ("run_id", "mode", "status", "started", "last_error")
+
+
+def ran_with(run: dict[str, Any]) -> list[Any]:
+    """The arguments a run's script got: a code-free task's fixed ones, then those given after --."""
+    script = run.get("script")
+    return [*(script.get("args") or [] if isinstance(script, dict) else []), *(run.get("argv") or [])]
+
+
 USAGE_RE = re.compile(r"^\s*usage\b[^:\n]{0,30}:\s*(\S.*)$", re.I | re.M)
 FLAG_ACTIONS = frozenset({"store_true", "store_false", "store_const", "count", "help", "version"})
 
@@ -803,7 +811,8 @@ def find(query: str, limit: int = 10) -> dict[str, Any]:
 
 
 def how_to_call(index: SearchIndex, general: Task, users_by_general: dict[str, list[str]]) -> dict[str, Any]:
-    """How a general script is used: its arguments (script_usage), its API doc, how many tasks use it, the latest ok
+    """How a general script is used: its arguments (script_usage), whether a task can run it with no code of its own
+    (`runnable`), its API doc, how many tasks use it, the latest ok
     apply or read of one of them (an example to copy, with the arguments it ran with), their typical duration and
     their latest failure."""
     entries = index.entries
@@ -824,6 +833,7 @@ def how_to_call(index: SearchIndex, general: Task, users_by_general: dict[str, l
     failure = {k: failed[-1][k] for k in ("task", "run_id", "mode", "started", "last_error")} if failed else None
     return {
         "usage": str(entries[str(general.folder)]["usage"]) if str(general.folder) in entries else "",
+        "runnable": general.raw.get("runnable") is True,
         "doc": str(doc) if doc.is_file() else None,
         "users": len(users),
         "example": example,

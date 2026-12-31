@@ -178,6 +178,13 @@ def tty_of(slave: int) -> Any:
     return hook
 
 
+AGENT_SESSION_ENV = {
+    str(a["session_env"])
+    for a in json.loads((ROOT / "src/opsquire/data/retinue.json").read_text())["agents"].values()
+    if a.get("session_env")
+}
+
+
 class OpsTestCase(unittest.TestCase):
     """A scratch home per test, with the helpers every area uses."""
 
@@ -190,7 +197,7 @@ class OpsTestCase(unittest.TestCase):
         self.creds = self.tmp / "creds.json"
         self.creds.write_text(json.dumps({"metrics": {"prod": {"token": "SECRET-TOKEN-123456"}}}))
         self.env = {
-            **{k: v for k, v in os.environ.items() if k != "WSL_DISTRO_NAME"},
+            **{k: v for k, v in os.environ.items() if k != "WSL_DISTRO_NAME" and k not in AGENT_SESSION_ENV},
             "OPSQUIRE_HOME": str(self.home),
             "OPSQUIRE_CREDS": str(self.creds),
             "OPSQUIRE_AUTHOR": "test",
@@ -243,14 +250,16 @@ class OpsTestCase(unittest.TestCase):
         self.addCleanup(os.close, slave)
         return slave
 
-    def ui_process(self, port: int) -> subprocess.Popen[str]:
+    def ui_process(self, port: int, sigint_ignored: bool = False) -> subprocess.Popen[str]:
         """`opsquire ui` on this home; the test stops it, and its stdout pipe is closed once the test ends. Its stderr
-        goes to ui-<port>.err, with a traceback of every thread when it is aborted (faulthandler)."""
+        goes to ui-<port>.err, with a traceback of every thread when it is aborted (faulthandler). `sigint_ignored`
+        starts it the way a shell starts a background job."""
         err = (self.tmp / f"ui-{port}.err").open("w")
         self.addCleanup(err.close)
         env = {**self.env, "PYTHONFAULTHANDLER": "1"}
         cmd = [*CLI, "ui", "--port", str(port)]
-        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=err, text=True)
+        ignore = (lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)) if sigint_ignored else None
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=err, text=True, preexec_fn=ignore)
         self.ui_errs[proc.pid] = Path(err.name)
         if proc.stdout:
             self.addCleanup(proc.stdout.close)
@@ -281,6 +290,10 @@ class OpsTestCase(unittest.TestCase):
         (folder / f"main.{lang}").write_text(body)
         (folder / "test_main.py").unlink(missing_ok=True)
         return folder
+
+    def set_meta(self, folder: Path, **fields: Any) -> None:
+        meta = json.loads((folder / "meta.json").read_text())
+        (folder / "meta.json").write_text(json.dumps(meta | fields))
 
     def hand_over(self, task: str, *args: str) -> None:
         """Say the task is ready, as its agent does once it stops editing: only then does it reach the inbox."""

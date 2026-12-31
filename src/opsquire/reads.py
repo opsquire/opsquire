@@ -28,7 +28,7 @@ from .model import (
 )
 from .query import all_runs, runs_for
 
-FINISHED = ("ok", "failed", "partial", "aborted", "interrupted", "blocked")
+FINISHED = ("ok", "failed", "partial", "timed_out", "aborted", "interrupted", "blocked")
 
 
 def ledger(key: str) -> Path:

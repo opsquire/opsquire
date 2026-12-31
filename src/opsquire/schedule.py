@@ -13,7 +13,7 @@ import statistics
 from pathlib import Path
 from typing import Any
 
-from .model import Task, content_digest, home_dir, load_task, read_json, runs_dir, task_folder
+from .model import Task, code_version, content_digest, home_dir, load_task, read_json, runs_dir, task_folder
 from .runner import load_run
 
 SNAPSHOT = "snapshot"
@@ -178,14 +178,26 @@ def step_files(step: dict[str, Any], key: str = "files") -> dict[str, str]:
     return {str(k): str(v) for k, v in files.items()}
 
 
-def prerun(plan: Task, runs: list[dict[str, Any]], skip: set[int]) -> dict[str, Any] | None:
-    """The pre-run an apply of this plan runs from: the latest dry run of the plan since its last apply that ran a
-    step, in which every step left ran ok with the arguments the plan gives it now and kept its snapshot. An apply
-    uses its pre-run up: after one stops, the steps left get a fresh pre-run. None when there is none."""
-    plan_specs = specs(plan)
+def since_last_apply(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The plan's finished runs after its last apply that ran a step."""
     done = finished(runs)
     last = max((i for i, r in enumerate(done) if r.get("mode") == "apply" and ran_a_step(r)), default=-1)
-    for r in reversed(done[last + 1 :]):
+    return done[last + 1 :]
+
+
+def prerun_ok(spec: dict[str, Any], status: str) -> bool:
+    """A step's pre-run status lets the apply go ahead: ok, or a verify step that failed, since in a dry run it reads
+    the state before the change."""
+    return status == "ok" or bool(spec.get("verify")) and status in ("failed", "partial")
+
+
+def prerun(plan: Task, runs: list[dict[str, Any]], skip: set[int]) -> dict[str, Any] | None:
+    """The pre-run an apply of this plan runs from: the latest dry run of the plan since its last apply that ran a
+    step, in which every step left ran ok (see prerun_ok) with the arguments the plan gives it now and kept its
+    snapshot. An apply uses its pre-run up: after one stops, the steps left get a fresh pre-run. None when there is
+    none."""
+    plan_specs = specs(plan)
+    for r in reversed(since_last_apply(runs)):
         if r.get("mode") != "dry" or r.get("status") != "ok":
             continue
         steps = r.get("steps") or []
@@ -196,7 +208,8 @@ def prerun(plan: Task, runs: list[dict[str, Any]], skip: set[int]) -> dict[str, 
             if i in skip:
                 continue
             root = snapshot_root(step)
-            if step.get("status") != "ok" or step.get("skipped") or not same_step(spec, step) or root is None:
+            ran = prerun_ok(spec, str(step.get("status")))
+            if not ran or step.get("skipped") or not same_step(spec, step) or root is None:
                 break
             frozen[i] = {
                 "run_id": step.get("run_id"),
@@ -206,6 +219,24 @@ def prerun(plan: Task, runs: list[dict[str, Any]], skip: set[int]) -> dict[str, 
             }
         else:
             return {"run_id": r.get("run_id"), "started": r.get("started"), "steps": frozen}
+    return None
+
+
+def reusable(plan: Task, runs: list[dict[str, Any]], i: int, task: Task) -> dict[str, Any] | None:
+    """Step i's record in an earlier pre-run since the plan's last apply that a new pre-run keeps instead of running
+    the step again: the same arguments, a status prerun_ok accepts, its snapshot kept, and the step's files unchanged
+    since (the rule an apply of the task alone follows for its dry run). None when there is none."""
+    plan_specs = specs(plan)
+    current = code_version(task.file_hashes())
+    for r in reversed(since_last_apply(runs)):
+        steps = r.get("steps") or []
+        if r.get("mode") != "dry" or len(steps) <= i or len(steps) > len(plan_specs):
+            continue
+        step = steps[i]
+        if not prerun_ok(plan_specs[i], str(step.get("status"))) or step.get("skipped"):
+            continue
+        if same_step(plan_specs[i], step) and snapshot_root(step) and code_version(step_files(step)) == current:
+            return {**step, "reused_from": step.get("reused_from") or r.get("run_id")}
     return None
 
 

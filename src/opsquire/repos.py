@@ -17,20 +17,35 @@ import secrets
 import shutil
 import stat
 import subprocess
+import tempfile
 import time
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import homegit
-from .model import OpsquireError, group_mode, home_dir, main_home, read_json, shared_home, write_json
+from . import handover, homegit
+from .ledger import signals_held
+from .model import (
+    OpsquireError,
+    author_key,
+    group_mode,
+    home_dir,
+    iso,
+    main_home,
+    now,
+    read_json,
+    shared_home,
+    write_json,
+)
 
 REPOS_FILE = "repos.json"
 COPIES = homegit.REPO_COPIES
 STATE = ".opsquire-pr.json"
 CHAT = "chat"
 CLONES = ".clones"
+PATCHES = "patches"
 # Hooks never run in opsquire's own clones, and Git LFS never downloads content into a copy.
 CLONE_GIT = ["-c", "core.hooksPath=/dev/null"]
 NO_LFS = {"GIT_LFS_SKIP_SMUDGE": "1"}
@@ -80,11 +95,11 @@ def get_repo(name: str) -> Repo:
     return repos[name]
 
 
-def git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
+def git(repo: Path, *args: str, env: dict[str, str] | None = None, stdin: str | None = None) -> str:
     exe = shutil.which("git")
     if not exe:
         raise OpsquireError("git is not installed")
-    r = subprocess.run([exe, "-C", str(repo), *args], capture_output=True, text=True, env=env)
+    r = subprocess.run([exe, "-C", str(repo), *args], capture_output=True, text=True, env=env, input=stdin)
     if r.returncode != 0:
         raise OpsquireError(f"git {' '.join(args[:2])} in {repo}: {r.stderr.strip()[:300]}")
     return r.stdout
@@ -166,10 +181,40 @@ def owner_id() -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "-", os.environ.get("OPSQUIRE_ASK_ID", CHAT))
 
 
-def checkout(name: str, base: str | None = None) -> Path:
-    """Export the repo's base branch (or `base`, e.g. a colleague's PR branch) into a copy; returns its path. An ask
-    reuses its one copy per repo and base; outside an ask every checkout is a new copy, so chat sessions never share
-    (and push) each other's edits."""
+def session_key() -> str:
+    """What tells the calling chat session from every other (its id in the author), or "" when the author names
+    only a tool or nobody."""
+    return author_key(handover.author())
+
+
+def session_copy(name: str, base: str, session: str) -> Path | None:
+    """The newest chat copy of the repo and base that this session checked out."""
+    root = copies_dir(CHAT)
+    found = []
+    for copy in root.iterdir() if root.is_dir() else ():
+        if copy.name.startswith(".") or not (copy / STATE).is_file():
+            continue
+        state = copy_state(copy)
+        if (state.get("session"), state.get("repo"), state.get("base")) == (session, name, base):
+            found.append((float(state.get("extracted") or 0), copy))
+    return max(found)[1] if found else None
+
+
+def pr_state(url: str) -> str:
+    """How GitHub has the PR now, from one call: "open", "merged" or "closed"; "" when it cannot be asked."""
+    try:
+        return gh("pr", "view", url, "--json", "state", "--jq", ".state").strip().lower()
+    except OpsquireError:
+        return ""
+
+
+def checkout(name: str, base: str | None = None, reuse: bool = False) -> tuple[Path, str]:
+    """Export the repo's base branch (or `base`, e.g. a colleague's PR branch) into a copy; returns its path and
+    what the caller should know about it ("" for nothing). An ask reuses its one copy per repo and base; outside an
+    ask every checkout is a new copy, so chat sessions, and the subagents of one, never share (and push) each
+    other's edits. `reuse` asks for the newest copy the calling session made instead, to go on with its own change;
+    once that copy's PR is merged or closed it gets a new copy at the current base all the same, so no second
+    change is built on the old one."""
     repo = get_repo(name)
     base = base or repo.base
     if (
@@ -179,9 +224,25 @@ def checkout(name: str, base: str | None = None) -> Path:
         raise OpsquireError(f"not a branch name: {base!r}")
     owner = owner_id()
     label = name if base == repo.base else f"{name}-{slug(base)}"
+    session = session_key() if owner == CHAT else ""
+    mine = session_copy(name, base, session) if session else None
+    note = ""
+    if mine and reuse:
+        pr = str(copy_state(mine).get("pr") or "")
+        landed = pr_state(pr) if pr else ""
+        if landed not in ("merged", "closed"):
+            has = f"; its PR {pr} is {landed or 'not readable right now'}" if pr else ""
+            return mine, f"this session's copy, reused{has}"
+        note = f"new copy; this session's earlier one {mine} has its PR {landed} ({pr})"
+    elif mine:
+        again = f"opsquire repo checkout {name}" + ("" if base == repo.base else f" --base {base}")
+        note = f"new copy; this session already has {mine}, and `{again} --reuse` goes on in that one"
+    elif reuse and owner == CHAT:
+        why = "this session has none yet" if session else "the session is not known (set OPSQUIRE_AUTHOR)"
+        note = f"new copy; nothing to reuse, {why}"
     dest = copies_dir(owner) / (label if owner != CHAT else f"{label}-{secrets.token_hex(4)}")
     if (dest / STATE).is_file():
-        return dest
+        return dest, ""
     fetch(repo, base)
     ensure_clone(repo)
     sha = clone_git(repo, "rev-parse", f"origin/{base}").strip()
@@ -190,17 +251,18 @@ def checkout(name: str, base: str | None = None) -> Path:
         clone_git(repo, "worktree", "add", "-q", "--detach", str(dest), sha)
         exclude = repo.clone / "info" / "exclude"
         exclude.parent.mkdir(exist_ok=True)
-        if STATE not in (exclude.read_text().split() if exclude.is_file() else []):
+        if f"/{STATE}" not in (exclude.read_text().split() if exclude.is_file() else []):
             with exclude.open("a") as f:
                 f.write(f"/{STATE}\n")
         if shared_home():
             share_tree(dest)
-        write_json(dest / STATE, {"repo": name, "base": base, "base_sha": sha, "extracted": time.time()})
+        state = {"repo": name, "base": base, "base_sha": sha, "extracted": time.time()}
+        write_json(dest / STATE, state | ({"session": session} if session else {}))
     except BaseException:
         shutil.rmtree(dest, ignore_errors=True)
         prune_worktrees(repo)
         raise
-    return dest
+    return dest, note
 
 
 def share_tree(root: Path) -> None:
@@ -223,6 +285,14 @@ def prune_worktrees(repo: Repo) -> None:
 def copy_state(copy: Path) -> dict[str, Any]:
     state = copy / STATE
     if not state.is_file():
+        patch = patch_path(copy)
+        if patch.is_file():
+            with patch.open(errors="replace") as f:
+                restore = next((line[len(RESTORE) :].strip() for line in f if line.startswith(RESTORE)), str(patch))
+            raise OpsquireError(
+                f"{copy} was removed by `opsquire repo prune`; the edits in it that never landed are saved in "
+                f"{patch}. To go on with them: {restore}"
+            )
         raise OpsquireError(f"{copy} is not a repo copy made by `opsquire repo checkout`")
     data: dict[str, Any] = read_json(state)
     return data
@@ -246,6 +316,31 @@ def candidates(copy: Path) -> list[str]:
         return walk(copy)
     out = git(copy, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     return sorted({f for f in out.split("\0") if f and os.path.lexists(copy / f)})
+
+
+def ignored_new(copy: Path) -> list[str]:
+    """New files the repo's ignore rules keep out of the commit (a wholly ignored new folder is one `dir/` entry).
+    Force-adding one (`git add -f`) puts it in the index, so it counts as a change instead."""
+    if not (copy / ".git").exists():
+        return []
+    flags = ["--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"]
+    out = git(copy, "ls-files", "-z", *flags)
+    return sorted(f for f in out.split("\0") if f and f != STATE and not ignored(f))
+
+
+def unmerged(copy: Path) -> list[str]:
+    """Paths a `sync` left in conflict: unmerged in the copy's index until `git add` settles each."""
+    if not (copy / ".git").exists():
+        return []
+    return sorted({rec.split("\t", 1)[1] for rec in git(copy, "ls-files", "-z", "--unmerged").split("\0") if rec})
+
+
+def conflict_note(copy: Path, files: list[str]) -> str:
+    return (
+        f"{copy} has conflicts from `opsquire repo sync` that are not resolved yet:\n"
+        + "".join(f"  {f}\n" for f in files)
+        + f"edit each file (the markers show both sides), then run `git -C {copy} add <path>` for it"
+    )
 
 
 def walk(copy: Path) -> list[str]:
@@ -284,11 +379,28 @@ def slug(text: str) -> str:
     return out or "change"
 
 
-def open_pr(copy: Path, title: str, body: str, branch: str | None = None) -> dict[str, Any]:
-    """Commit the copy's changes (GitHub-signed) to a branch and open its PR, or add a commit to an existing one."""
+def open_pr(
+    copy: Path, title: str, body: str, branch: str | None = None, leave_out: Collection[str] = ()
+) -> dict[str, Any]:
+    """Commit the copy's changes (GitHub-signed) to a branch and open its PR, or add a commit to an existing one. New
+    files the repo's .gitignore hides must be force-added or named in `leave_out`, never dropped silently."""
     state = copy_state(copy)
     repo = get_repo(state["repo"])
     base = state.get("base", repo.base)
+    conflicts = unmerged(copy)
+    if conflicts:
+        raise OpsquireError(conflict_note(copy, conflicts))
+    named = {p.rstrip("/") for p in leave_out}
+    hidden = ignored_new(copy)
+    left_out = [f for f in hidden if f.rstrip("/") in named]
+    unnamed = [f for f in hidden if f not in left_out]
+    if unnamed:
+        raise OpsquireError(
+            f"{copy} has new files its .gitignore keeps out of the commit:\n"
+            + "".join(f"  {f}\n" for f in unnamed)
+            + f"add each one the PR needs with `git -C {copy} add -f <path>`, or pass --leave-out <path> for each "
+            "one it does not"
+        )
     changed, deleted = changes(copy)
     if not changed and not deleted and not state.get("pushed"):
         raise OpsquireError(f"{copy} has no changes against {base}")
@@ -312,18 +424,29 @@ def open_pr(copy: Path, title: str, body: str, branch: str | None = None) -> dic
         raise OpsquireError(f"refusing to commit straight onto {base}; open a PR from a new branch")
     head = branch_head(repo, branch)
     created = False
+    # After a `sync` the PR's branch still stands on the old base, where whole files from the new one would show the
+    # base's own changes as this PR's and keep GitHub's conflicts. GitHub only signs a commit it adds to a branch's
+    # tip, so the changes go as one commit onto a helper branch at the new base, and the PR's branch then moves to
+    # that commit in one step: it is never without the change.
+    rebuilt = bool(state.get("rebase")) and branch == earlier and head is not None
+    target = f"{branch}-{secrets.token_hex(4)}" if rebuilt else branch
     if onto_base:
         # The copy holds whole files from base_sha; if the branch moved since, pushing them would revert those
         # commits, so GitHub must refuse unless the head is still what this copy last saw.
         head = state.get("commit") or state["base_sha"]
-    elif head is None:
+    elif rebuilt and head != state.get("commit"):
+        raise OpsquireError(
+            f"branch {branch} on {repo.github} has commits this copy did not push, and moving it to the new base "
+            f"would drop them; pass --branch <new-name> to open a new PR from this copy"
+        )
+    elif head is None or rebuilt:
         gh(
             "api",
             "-X",
             "POST",
             f"repos/{repo.github}/git/refs",
             "-f",
-            f"ref=refs/heads/{branch}",
+            f"ref=refs/heads/{target}",
             "-f",
             f"sha={state['base_sha']}",
         )
@@ -336,7 +459,7 @@ def open_pr(copy: Path, title: str, body: str, branch: str | None = None) -> dic
     current |= {f: blob_digest(copy / f) if (copy / f).is_file() else "deleted" for f in pushed if f not in current}
     send = {f: d for f, d in current.items() if pushed.get(f) != d}
     if not send and state.get("commit"):
-        return summary(repo, state, changed, deleted)
+        return summary(repo, state, changed, deleted, left_out)
     additions = [
         {"path": f, "contents": base64.b64encode((copy / f).read_bytes()).decode()}
         for f, d in send.items()
@@ -349,7 +472,7 @@ def open_pr(copy: Path, title: str, body: str, branch: str | None = None) -> dic
         "query": mutation,
         "variables": {
             "input": {
-                "branch": {"repositoryNameWithOwner": repo.github, "branchName": branch},
+                "branch": {"repositoryNameWithOwner": repo.github, "branchName": target},
                 "expectedHeadOid": head,
                 "message": {
                     "headline": headline,
@@ -364,12 +487,19 @@ def open_pr(copy: Path, title: str, body: str, branch: str | None = None) -> dic
         oid = ((out.get("data") or {}).get("createCommitOnBranch") or {}).get("commit", {}).get("oid")
         if not oid:
             raise OpsquireError(f"GitHub refused the commit: {json.dumps(out.get('errors') or out)[:400]}")
+        if rebuilt:
+            ref = f"repos/{repo.github}/git/refs/heads/{branch}"
+            gh("api", "-X", "PATCH", ref, "-f", f"sha={oid}", "-F", "force=true")
     except BaseException:
         if created:
             # The branch was made for this commit only; left behind it would block the next try under the same name.
             with contextlib.suppress(OpsquireError):
-                gh("api", "-X", "DELETE", f"repos/{repo.github}/git/refs/heads/{branch}")
+                gh("api", "-X", "DELETE", f"repos/{repo.github}/git/refs/heads/{target}")
         raise
+    if rebuilt:
+        with contextlib.suppress(OpsquireError):
+            gh("api", "-X", "DELETE", f"repos/{repo.github}/git/refs/heads/{target}")
+    state.pop("rebase", None)
     existing = gh("pr", "list", "--repo", repo.github, "--head", branch, "--state", "open", "--json", "url")
     urls = [p["url"] for p in json.loads(existing or "[]")]
     if urls or onto_base:
@@ -379,10 +509,12 @@ def open_pr(copy: Path, title: str, body: str, branch: str | None = None) -> dic
         url = gh(*create, "--title", headline, "--body", body).strip().splitlines()[-1]
     state |= {"branch": branch, "title": title, "pr": url, "commit": oid, "pushed": pushed | send}
     write_json(copy / STATE, state)
-    return summary(repo, state, changed, deleted)
+    return summary(repo, state, changed, deleted, left_out)
 
 
-def summary(repo: Repo, state: dict[str, Any], changed: list[str], deleted: list[str]) -> dict[str, Any]:
+def summary(
+    repo: Repo, state: dict[str, Any], changed: list[str], deleted: list[str], left_out: list[str]
+) -> dict[str, Any]:
     base = state.get("base", repo.base)
     return {
         "repo": repo.name,
@@ -392,6 +524,7 @@ def summary(repo: Repo, state: dict[str, Any], changed: list[str], deleted: list
         "url": state["pr"],
         "changed": changed,
         "deleted": deleted,
+        "left_out": left_out,
         "auto_deploy_base": base in repo.auto_deploy or state["branch"] in repo.auto_deploy,
     }
 
@@ -426,16 +559,77 @@ def remote_tip(repo: Repo, base: str, where: Path | None = None) -> str | None:
 
 
 def stale_copy_note(copy: Path) -> str:
-    """`checkout` fetches the clone first, but quietly goes on from the last fetch when it cannot reach the remote."""
+    """`checkout` fetches the clone first, but quietly goes on from the last fetch when it cannot reach the remote,
+    and a reused copy stays at the commit it was made from."""
     state = copy_state(copy)
     repo = get_repo(state["repo"])
     tip = remote_tip(repo, state["base"])
     if not tip or tip == state["base_sha"]:
         return ""
     return (
-        f"{copy} is {state['base']} at {state['base_sha'][:10]} but the remote is at {tip[:10]}: opsquire could not "
-        f"fetch, so its code is old. Run `opsquire repo clone {repo.name}` (it fetches), then check out again"
+        f"{copy} is {state['base']} at {state['base_sha'][:10]} but the remote is at {tip[:10]}, so its code is old. "
+        f"Run `opsquire repo sync {copy}` to move it and its edits to the newer {state['base']}"
     )
+
+
+def sync(copy: Path) -> dict[str, Any]:
+    """Move a copy to the tip of its base branch and make that the base `pr` compares with. The copy's edits (staged
+    first, so new files count) are merged three-way onto the tip from the commit the copy was made from, whatever
+    its HEAD is by now; a conflict stays in its file as markers and in the index as an unmerged path, which `pr`
+    refuses. What `pr` pushed was against the old base, so nothing counts as pushed afterwards and a PR branch of
+    this copy's own is rebuilt on the new base by the next `pr`. Ctrl-C waits for the merge, and a merge that fails
+    puts the copy back as it was."""
+    state = copy_state(copy)
+    repo = get_repo(state["repo"])
+    base = state.get("base", repo.base)
+    if not (copy / ".git").exists():
+        raise OpsquireError(
+            f"{copy} was made before copies had git of their own and cannot be moved; run `opsquire repo checkout "
+            f"{repo.name}` and redo its edits there"
+        )
+    conflicts = unmerged(copy)
+    if conflicts:
+        raise OpsquireError(conflict_note(copy, conflicts))
+    if not fetch(repo, base):
+        raise OpsquireError(
+            f"could not fetch {base} of {repo.name}; run `opsquire repo clone {repo.name}` in your own terminal (it "
+            f"fetches), then `opsquire repo sync {copy}` again"
+        )
+    old, tip = state["base_sha"], clone_git(repo, "rev-parse", f"origin/{base}").strip()
+    result: dict[str, Any] = {"copy": str(copy), "base": base, "from": old, "to": tip, "conflicts": []}
+    if tip == old:
+        return result
+    env = os.environ | NO_LFS
+    head = git(copy, "rev-parse", "HEAD").strip()
+    git(copy, *CLONE_GIT, "add", "-A", env=env)
+    edits = git(copy, "write-tree").strip()
+    sides = {f"GITHEAD_{edits}": "this copy", f"GITHEAD_{tip}": f"origin/{base}"}
+    with signals_held():
+        try:
+            try:
+                git(copy, *CLONE_GIT, "merge-recursive", old, "--", edits, tip, env=env | sides)
+            except OpsquireError:
+                result["conflicts"] = unmerged(copy)
+                if not result["conflicts"]:
+                    raise
+            git(copy, "update-ref", "--no-deref", "HEAD", tip)
+            if not result["conflicts"]:
+                git(copy, "reset", "-q", "--intent-to-add")
+            state["base_sha"] = tip
+            if state.get("commit"):
+                state["pushed"] = {}
+                if state.get("branch") == base:
+                    del state["commit"]
+                else:
+                    state["rebase"] = True
+            write_json(copy / STATE, state)
+        except BaseException:
+            with contextlib.suppress(OpsquireError):
+                git(copy, "read-tree", "--reset", "-u", edits, env=env)
+                git(copy, "update-ref", "--no-deref", "HEAD", head)
+                git(copy, "reset", "-q", "--intent-to-add")
+            raise
+    return result
 
 
 def freshness(repo: Repo) -> str:
@@ -491,6 +685,7 @@ def drop(owner: str) -> None:
 
 
 LEFTOVER_KEEP_S = 86400.0
+PATCH_KEEP_DAYS = 90
 EXPORT_GAP_S = 2.0
 CTIME_SLACK_S = 1.0
 
@@ -596,16 +791,86 @@ def remove_copy(copy: Path) -> None:
     shutil.rmtree(gone, ignore_errors=True)
 
 
+RESTORE = "restore: "
+
+
+def patch_path(copy: Path) -> Path:
+    return main_home() / COPIES / PATCHES / f"{copy.name}.patch"
+
+
+def write_diff(out: Path, copy: Path, sha: str, paths: list[str], where: Path) -> None:
+    """The copy's `paths` against commit `sha` of the repository at `where`, as a patch. The index and the new
+    objects are scratch ones, so `where` (the clone, or the operator's checkout) is only read."""
+    with tempfile.TemporaryDirectory() as scratch:
+        (Path(scratch) / "objects").mkdir()
+        env = os.environ | {
+            "GIT_INDEX_FILE": f"{scratch}/index",
+            "GIT_OBJECT_DIRECTORY": f"{scratch}/objects",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(where / git(where, "rev-parse", "--git-path", "objects").strip()),
+        }
+        tree = f"--work-tree={copy}"
+        git(where, tree, "read-tree", sha, env=env)
+        index = ["update-index", "--add", "--remove", "--replace", "-z", "--stdin"]
+        git(where, tree, *index, env=env, stdin="\0".join(paths))
+        diff = ["diff-index", "--cached", "--binary", "--full-index", "--no-renames", f"--output={out}", sha]
+        git(where, tree, *diff, env=env)
+
+
+def save_patch(copy: Path, state: dict[str, Any], landed: str) -> Path:
+    """Everything `pr` would commit from the copy (new, deleted, binary and force-added files; never ignored build
+    output) as one patch `git apply` takes, under a header that says where it came from and how to restore it. It
+    gets its name only once it is whole and not empty; anything less raises, and the caller keeps the copy."""
+    repo = get_repo(state["repo"])
+    base, sha = state.get("base", repo.base), state["base_sha"]
+    changed, deleted = changes(copy)
+    patch = patch_path(copy)
+    patch.parent.mkdir(parents=True, exist_ok=True)
+    tmp = patch.with_name(f".{patch.name}.{os.getpid()}.tmp")
+    try:
+        try:
+            clone_git(repo, "cat-file", "-e", f"{sha}^{{commit}}")
+            where = repo.clone
+        except OpsquireError:
+            where = repo.path
+        write_diff(tmp, copy, sha, changed + deleted, where)
+        if not tmp.stat().st_size:
+            raise OpsquireError(f"git finds no difference between {copy} and its base commit")
+        again = f"opsquire repo checkout {repo.name}" + ("" if base == repo.base else f" --base {base}")
+        header = [
+            f"copy: {copy}",
+            f"repo: {repo.name}",
+            f"base: {base}",
+            f"base_sha: {sha}",
+            f"pr: {state['pr']} ({landed})" if state.get("pr") else "pr: none",
+            f"when: {iso(now())}",
+            f"{RESTORE}run `{again}`, then `git -C <the new copy> apply --3way {patch}`",
+        ]
+        tmp.write_bytes("\n".join(header).encode() + b"\n\n" + tmp.read_bytes())
+        tmp.replace(patch)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return patch
+
+
 def prune_chat_copies(days: float, dry: bool = False) -> dict[str, list[dict[str, Any]]]:
-    """Chat copies idle `days` or more: deleted when every edit is on GitHub (or there never was one), kept and
-    reported when an edit is not, or when the base commit cannot be read to tell. An ask's copies are its own and
-    stay; leftovers of an interrupted checkout or prune go after a day."""
+    """Chat copies idle `days` or more. Deleted when every edit is on GitHub (or there never was one). With edits
+    that are not: kept and reported while their PR is open (the chat may push follow-ups) or cannot be asked about;
+    once the PR is merged or closed, or with no PR at all, the edits are saved as a patch under `.repos/patches/`
+    and the copy is deleted, never before the patch is written. Kept and reported too when the base commit cannot
+    be read to tell. An ask's copies are its own and stay; leftovers of an interrupted checkout or prune go after a
+    day. A saved patch goes PATCH_KEEP_DAYS after it was written."""
     at = time.time()
     removed: list[dict[str, Any]] = []
     kept: list[dict[str, Any]] = []
+    patches = sorted((main_home() / COPIES / PATCHES).glob("*.patch"))
+    expired = [p for p in patches if at - p.stat().st_mtime > PATCH_KEEP_DAYS * 86400]
+    for patch in [] if dry else expired:
+        patch.unlink()
+    out = {"removed": removed, "kept": kept, "expired": [{"path": str(p)} for p in expired]}
     root = copies_dir(CHAT)
     if not root.is_dir():
-        return {"removed": removed, "kept": kept}
+        return out
     for copy in sorted(root.iterdir()):
         if copy.name.startswith("."):
             if copy.name.endswith(".tmp") and copy.is_dir() and at - copy.lstat().st_mtime > LEFTOVER_KEEP_S:
@@ -623,16 +888,27 @@ def prune_chat_copies(days: float, dry: bool = False) -> dict[str, list[dict[str
             continue
         state = copy_state(copy)
         info = {"path": str(copy), "idle_days": round(idle, 1), "pr": state.get("pr") or "", "bytes": scan.size}
-        if scan.unpushed is None or scan.unpushed:
-            kept.append(info | {"unpushed": scan.unpushed})
+        if scan.unpushed is None:
+            kept.append(info | {"unpushed": None, "case": "base-unreadable"})
             continue
+        if scan.unpushed:
+            landed = pr_state(state["pr"]) if state.get("pr") else "none"
+            info |= {"unpushed": scan.unpushed, "case": f"pr-{landed or 'unreadable'}"}
+            if landed in ("open", ""):
+                kept.append(info)
+                continue
+            try:
+                info["patch"] = str(patch_path(copy) if dry else save_patch(copy, state, landed))
+            except (OpsquireError, OSError) as e:
+                kept.append(info | {"case": "patch-failed", "error": str(e).splitlines()[0]})
+                continue
         if not dry:
             remove_copy(copy)
-        removed.append(info)
+        removed.append({"case": "no-edits"} | info)
     if removed and not dry:
         for repo in registry().values():
             prune_worktrees(repo)
-    return {"removed": removed, "kept": kept}
+    return out
 
 
 def clone(names: list[str]) -> list[dict[str, str]]:

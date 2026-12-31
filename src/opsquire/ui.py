@@ -44,7 +44,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__, chatread, codeview, ledger, policy, store, tend, tools
 from .ask import configured_fresh_after, pick_agent
-from .close import abandon_waiting, close_task
+from .close import abandon_waiting, close_task, reopen_task
 from .jobs import Jobs
 from .model import (
     IGNORED_PARTS,
@@ -322,6 +322,11 @@ def task_file(task_id: str, name: str) -> dict[str, Any]:
     return {"text": path.read_text(errors="replace")}
 
 
+def page_author() -> str:
+    """Who a decision made on the page is recorded as: the author of the shell the console runs in, else itself."""
+    return os.environ.get("OPSQUIRE_AUTHOR", "opsquire ui")
+
+
 def link_schedule(body: dict[str, Any]) -> dict[str, Any]:
     """Link inbox items, in the order given, into one schedule. Each step takes the arguments its inbox item shows,
     never any the page sends."""
@@ -337,7 +342,7 @@ def link_schedule(body: dict[str, Any]) -> dict[str, Any]:
     if any(items[x].get("steps") for x in ids):
         raise OpsquireError("a schedule does not take another schedule; link its steps' tasks instead")
     steps = [{"task": x, "args": shlex.split(str(items[x].get("args") or ""))} for x in ids]
-    plan = create_schedule(steps, str(body.get("purpose") or ""), os.environ.get("OPSQUIRE_AUTHOR", "opsquire ui"))
+    plan = create_schedule(steps, str(body.get("purpose") or ""), page_author())
     return {"id": plan.id}
 
 
@@ -563,10 +568,13 @@ class Handler(BaseHTTPRequestHandler):
                     str(body.get("outcome", "")),
                     str(body.get("note", "")),
                     str(run) if run else None,
+                    page_author(),
                 )
                 self.send_json(closed)
             elif url.path == "/api/abandon":
-                self.send_json(abandon_waiting(str(body.get("task", "")), str(body.get("note", ""))))
+                self.send_json(abandon_waiting(str(body.get("task", "")), str(body.get("note", "")), page_author()))
+            elif url.path == "/api/reopen":
+                self.send_json(reopen_task(str(body.get("task", "")), str(body.get("note", "")), page_author()))
             else:
                 self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
         except OpsquireError as e:
@@ -628,6 +636,7 @@ class UIServer(ThreadingHTTPServer):
         self.generation = 0
         self.followed = -1
         self.seen: tuple[str, dict[str, Any]] | None = None
+        self.wakes_at: str | None = None
         self.moved = threading.Condition()
         self.health: dict[str, Any] = {"state_s": None, "state_at": None, "state_error": ""}
         self.snapshots = Snapshots(self.timed_state)
@@ -646,6 +655,7 @@ class UIServer(ThreadingHTTPServer):
         ledger.observe()
         t0 = time.monotonic()
         built = state()
+        self.wakes_at = built.pop("wakes_at", None)
         self.health.update(state_s=round(time.monotonic() - t0, 3), state_at=iso(now()), state_error="")
         self.beaten = 0.0
         if self.seen:
@@ -711,8 +721,11 @@ class UIServer(ThreadingHTTPServer):
                 traceback.print_exc(file=sys.stderr)
 
     def look(self, force: bool = False) -> int:
-        """Bump `generation` when the home, a job or the code moved since the last look, and return it. The watcher
-        looks every second; a state request looks first too, so it never answers with a home older than itself."""
+        """Bump `generation` when the home, a job or the code moved since the last look, or the clock passed a time
+        the last state changes at by itself (a hold's end, say), and return it. The watcher looks every second; a state
+        request looks first too, so it never answers with a home older than itself."""
+        if self.wakes_at and self.wakes_at <= iso(now()):
+            self.wakes_at, force = None, True
         current = (fingerprint(), code_status(self.code))
         self.beat(current[1])
         with self.moved:

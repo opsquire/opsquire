@@ -27,6 +27,9 @@ if args[:3] == ["api", "-X", "POST"]:
     state["refs"][fields["ref"].removeprefix("refs/heads/")] = fields["sha"]
     save()
     print("{}")
+elif args[:3] == ["api", "-X", "PATCH"]:
+    state["refs"][args[3].split("/git/refs/heads/", 1)[1]] = args[args.index("-f") + 1].removeprefix("sha=")
+    save()
 elif args[:3] == ["api", "-X", "DELETE"]:
     state["refs"].pop(args[3].split("/git/refs/heads/", 1)[1])
     save()
@@ -104,6 +107,12 @@ elif args[:2] == ["pr", "list"] and "--head" not in args:
 elif args[:2] == ["pr", "list"]:
     head = args[args.index("--head") + 1]
     print(json.dumps([{"url": p["url"]} for p in state["prs"] if p["head"] == head]))
+elif args[:2] == ["pr", "view"]:
+    found = [p for p in state["prs"] if p["url"] == args[2]]
+    if not found or os.environ.get("FAKE_GH_OFFLINE"):
+        print("could not resolve to a PullRequest", file=sys.stderr)
+        sys.exit(1)
+    print(found[0].get("state", "OPEN"))
 elif args[:2] == ["pr", "create"]:
     url = f"https://github.com/{args[args.index('--repo') + 1]}/pull/{len(state['prs']) + 1}"
     state["prs"].append({"url": url, "head": args[args.index("--head") + 1], "base": args[args.index("--base") + 1]})

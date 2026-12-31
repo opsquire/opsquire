@@ -208,7 +208,7 @@ def suggestions(
                 "text": "an apply run finished ok; record how it really ended with `opsquire close`",
             }
         )
-    if m.outcome and m.changes_prod and not has_result(task.folder):
+    if m.outcome and m.outcome.get("state") != "abandoned" and m.changes_prod and not has_result(task.folder):
         out.append({"kind": "no-result", "text": "design.md has no `## Result` section saying what ended up live"})
     if status in ("ready", "draft") and not runs:
         age = days_since(m.created, at)
@@ -216,7 +216,12 @@ def suggestions(
             out.append(
                 {"kind": "stale", "text": f"never run, created {age:.0f} days ago; close it abandoned or run it"}
             )
-    if status not in CLOSED and m.changes_prod and last and last.get("status") in ("failed", "partial", "interrupted"):
+    if (
+        status not in CLOSED
+        and m.changes_prod
+        and last
+        and last.get("status") in ("failed", "partial", "timed_out", "interrupted")
+    ):
         age = days_since(str(last.get("ended") or last.get("started")), at)
         if age >= STALE_AFTER_FAILURE_DAYS:
             out.append(
@@ -361,7 +366,7 @@ def next_mode(task: Task, runs: list[dict[str, Any]], status: str) -> str | None
     if last.get("mode") == "apply" and last.get("status") != "aborted" and m.verify:
         if not m.stages or walked_every_stage(m, last):
             return "verify"
-    if last.get("status") in ("failed", "partial") and same_scripts:
+    if last.get("status") in ("failed", "partial", "timed_out") and same_scripts:
         return None
     return "dry"
 
@@ -650,15 +655,15 @@ def last_edit(task: Task) -> dt.datetime | None:
     return dt.datetime.fromtimestamp(max(stamps), dt.UTC) if stamps else None
 
 
-def recently_edited(task: Task, at: dt.datetime) -> bool:
+def draft_window_end(task: Task) -> dt.datetime | None:
     edited = last_edit(task)
-    return edited is not None and at - edited < dt.timedelta(hours=PREPARING_DRAFT_HOURS)
+    return edited + dt.timedelta(hours=PREPARING_DRAFT_HOURS) if edited else None
 
 
-def shared_edited_recently(files: list[str], at: dt.datetime) -> bool:
+def shared_edits_window_end(files: list[str]) -> dt.datetime | None:
     stamps = [p.stat().st_mtime for n in files if (p := home_dir() / n).is_file()]
-    window = dt.timedelta(hours=PREPARING_DRAFT_HOURS)
-    return bool(stamps) and at - dt.datetime.fromtimestamp(max(stamps), dt.UTC) < window
+    edited = dt.datetime.fromtimestamp(max(stamps), dt.UTC) if stamps else None
+    return edited + dt.timedelta(hours=PREPARING_DRAFT_HOURS) if edited else None
 
 
 def preparing_item(task: Task, view: dict[str, Any], ready: dict[str, Any]) -> dict[str, Any]:
@@ -750,10 +755,13 @@ def state(at: dt.datetime | None = None, with_offboarded: bool = False) -> dict[
             "changes_prod": m.changes_prod if m else bool(raw.get("changes_prod")),
             "stages": (m.stages or []) if m else [],
             "entry": m.entry if m else raw.get("entry"),
+            "script": m.script if m else raw.get("script"),
+            "script_args": shlex.join(m.args or []) if m else "",
             "verify": m.verify if m else raw.get("verify"),
             "targets": m.targets if m else list(raw.get("targets") or []),
             "uses": m.uses if m else [u for u in raw.get("uses") or [] if isinstance(u, str)],
             "links": m.links if m else [],
+            "limits": m.limits if m else {},
             "steps": [s.get("task") for s in (m.steps or [])] if m else [],
             "outcome": raw.get("outcome") if not validate_outcome(raw.get("outcome")) else None,
             "judged": raw.get("judged"),
@@ -840,6 +848,7 @@ def state(at: dt.datetime | None = None, with_offboarded: bool = False) -> dict[
                 }
             )
     holds = {t.id: kept for t in tasks if (kept := handover.held(t, at))}
+    wakes = [str(h["until"]) for h in holds.values() if isinstance(h.get("until"), str)]
     for t in tasks:
         if t.id in holds and task_views[t.id]["status"] not in CLOSED:
             for step in t.meta.steps or [] if t.meta else []:
@@ -867,7 +876,9 @@ def state(at: dt.datetime | None = None, with_offboarded: bool = False) -> dict[
         window, means someone is still working on it."""
         if t.id not in known:
             known[t.id] = handover.readiness(t, by_task.get(t.id, []))
-            if known[t.id]["ready"] and shared_edited_recently(known[t.id]["shared"], at):
+            ends = shared_edits_window_end(known[t.id]["shared"]) if known[t.id]["ready"] else None
+            if ends and ends > at:
+                wakes.append(iso(ends))
                 known[t.id] = {**known[t.id], "ready": False}
             plan = by_id.get(plan_of.get(t.id, ""))
             if not known[t.id]["ready"] and plan is not None and readiness(plan)["ready"]:
@@ -893,7 +904,10 @@ def state(at: dt.datetime | None = None, with_offboarded: bool = False) -> dict[
         status = "ready" if relint else str(v["status"])
         task_runs = by_task.get(t.id, [])
         nxt, handed = waiting_run(t, task_runs, status)
-        drafting = status == "draft" and t.meta is not None and t.kind != "general" and recently_edited(t, at)
+        ends = draft_window_end(t) if status == "draft" and t.meta is not None and t.kind != "general" else None
+        drafting = ends is not None and ends > at
+        if ends is not None and drafting:
+            wakes.append(iso(ends))
         if (nxt or drafting) and not readiness(t)["ready"]:
             preparing.append(preparing_item(t, v, readiness(t)))
             continue
@@ -940,6 +954,7 @@ def state(at: dt.datetime | None = None, with_offboarded: bool = False) -> dict[
         v["decide"] = needs_decision(v, mine[-1] if mine else None, busy)
     return {
         "generated": iso(at),
+        "wakes_at": min(wakes, default=None),
         "home": str(home),
         "inbox": shown,
         "preparing": sorted(preparing, key=lambda p: str(p["edited"]), reverse=True),
