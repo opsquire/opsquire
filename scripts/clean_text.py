@@ -4,7 +4,10 @@ machine: not in the repository, not in a CI secret. It is read from .private/ban
 ignores (one word or phrase per line or comma), or from OPSQUIRE_BANNED_WORDS; where neither is there, nothing is
 checked, so every check runs locally.
 
-A listed word matches with digits after it (`node` matches `node2`), never inside a longer word. The test suite checks
+A listed word matches with digits after it (`node` matches `node2`), never inside a longer word, and not inside a
+context the maintainer allows: .private/allowed-contexts.txt (or OPSQUIRE_ALLOWED_CONTEXTS) holds one regular
+expression per line, matched without case, and a word that lies wholly inside a match of one is not a hit. That file is
+as secret as the list, since its patterns name listed words. The test suite checks
 every file in the repository, signed_commit.py refuses a commit whose message or files hold one, export.py refuses a
 release that would publish one (or that goes to a repository whose history holds one), and this script checks
 everything already on a GitHub repository: its whole git history (every version of every file, every path, commit and
@@ -27,6 +30,8 @@ from typing import Any
 LIST_ENV = "OPSQUIRE_BANNED_WORDS"
 ROOT = Path(__file__).resolve().parent.parent
 LIST_FILE = ROOT / ".private" / "banned-words.txt"
+CONTEXTS_ENV = "OPSQUIRE_ALLOWED_CONTEXTS"
+CONTEXTS_FILE = ROOT / ".private" / "allowed-contexts.txt"
 FETCHED = "refs/clean-text"
 
 
@@ -37,12 +42,23 @@ def words() -> tuple[str, ...]:
     return tuple(sorted({w.strip().lower() for w in re.split(r"[\n,]", raw) if w.strip()}))
 
 
+@functools.cache
+def contexts() -> re.Pattern[str] | None:
+    """The allowed contexts as one pattern: from the environment, else the private file; blank and # lines skipped."""
+    raw = os.environ.get(CONTEXTS_ENV) or (CONTEXTS_FILE.read_text() if CONTEXTS_FILE.is_file() else "")
+    lines = [line.strip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("#")]
+    return re.compile("|".join(f"(?:{line})" for line in lines), re.IGNORECASE) if lines else None
+
+
 def hits(text: str) -> list[str]:
-    """The listed words in the text, each once."""
+    """The listed words in the text, each once, except where they lie inside an allowed context."""
     if not words():
         return []
+    low = text.lower()
     pattern = re.compile(r"(?<![a-z0-9])(" + "|".join(map(re.escape, words())) + r")(?![a-z])")
-    return sorted(set(pattern.findall(text.lower())))
+    allowed = [m.span() for m in c.finditer(low)] if (c := contexts()) else []
+    found = (m for m in pattern.finditer(low) if not any(a <= m.start() and m.end() <= b for a, b in allowed))
+    return sorted({m.group(1) for m in found})
 
 
 def git(cwd: Path, *args: str, stdin: str | None = None) -> str:

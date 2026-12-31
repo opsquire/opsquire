@@ -51,7 +51,10 @@ reports every step, including any tool that is missing. It writes
 `LOCAL.md` in the home from a template: edit it, it is where this home's rules live (who the operator is, what
 counts as a task here, areas, credentials, tools). Credentials go in `~/.creds` (or `$OPSQUIRE_CREDS`) as JSON;
 tasks declare what they need by key and get it as environment variables, and the runner redacts the values from
-every record. Agents never read the file.
+every record. Agents never read the file. Runs also mask token-shaped strings opsquire was not given (private key
+blocks, `Authorization` header values, access key ids, GitHub and Slack tokens, `sk-` keys, JWTs) as
+`[masked:<kind>]`, counted with the redactions; add your own regular expressions as `mask_patterns` in your config
+file (`opsquire doctor` fails on one that does not compile).
 
 From a checkout, for development:
 
@@ -94,8 +97,8 @@ Opsquire works with any coding agent that runs shell commands. Each one needs th
    calls opsquire from, so tasks, handovers and read tracking say whose they are.
 4. **GitHub, only for code changes.** `opsquire repo pr` sends signed commits and opens PRs with your `gh` login, so
    the agent's sandbox must reach `github.com`, `api.github.com` and `codeload.github.com` over HTTPS, including
-   POST (GraphQL). Making a repo's first clone may be refused in a sandbox; `opsquire repo clone <repo>` from your
-   own terminal does it once.
+   POST (GraphQL) and, to move a PR's branch after `opsquire repo sync`, PATCH. Making a repo's first clone may be
+   refused in a sandbox; `opsquire repo clone <repo>` from your own terminal does it once.
 
 **Claude Code.** Agents that `opsquire ask` starts need nothing more: opsquire sets their boundary and stops any
 whose check fails. For your own Claude Code chats, `init` installs the skill and the Stop hook; set the chat's
@@ -154,7 +157,16 @@ cost, so its asks show none and `--strict-budget` refuses it. Add tiers with
 the model in Codex's own config.
 
 **Any other agent.** Give it the contract line above, set its sandbox to the boundary and check it from inside.
-Opsquire starts only the agents in its `retinue.json` itself.
+Opsquire starts only the agents in its `retinue.json` itself. [Agent compatibility](docs/AGENT-COMPATIBILITY.md) says
+what opsquire needs from an agent, which agents have it and how to add one.
+
+**MCP clients.** An agent that speaks MCP but has no shell allowlist of its own (or a weak one) can use opsquire
+through `opsquire mcp`, a stdio MCP server with one tool per command the contract gives agents (`find`, `new`,
+`lint`, `handover`, `wait`, `log`, `doctor_boundary` and the like) and none that runs, closes or holds a task, so
+opsquire itself keeps those yours. Each tool takes the command's options by name and returns what it prints (its
+`--json` output where it has one). `opsquire integrate` prints the entry to add to the client's MCP config; it writes
+no agent's config. The server works as `OPSQUIRE_AUTHOR` when it starts, else as `mcp <client name>`. The boundary
+above still applies.
 
 ## Daily use
 
@@ -216,7 +228,11 @@ opsquire ask --model quick ...      a tier the agent's retinue entry defines (qu
 opsquire ask --resume <id> --fresh "..."   continue a chat in a new agent session briefed from its records; the
                                    console does this for follow-ups once a chat turn cost $5 (Settings changes it)
 opsquire repo clone [<repo>]       make (or fetch) opsquire's own clone of each registered repo
-opsquire repo checkout|pr ...      (for agents) change a registered repo through a GitHub-signed PR
+opsquire repo checkout|sync|pr ... (for agents) change a registered repo through a GitHub-signed PR; every
+                                   checkout is a new copy, and `checkout <repo> --reuse` returns the newest one
+                                   the calling session made, only to go on with that copy's own change
+opsquire repo prune [--days N] [--dry]   settle idle chat copies now, as the daily sweep does: remove them, saving
+                                   edits that never landed as a patch under `.repos/patches/` (kept 90 days)
 ```
 
 What ask agents may use beyond their retinue's allowed tools is set in the console's Settings (the home's

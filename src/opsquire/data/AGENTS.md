@@ -21,9 +21,9 @@ profile (README, Agents). Any other agent (a chat's, say) keeps the
 boundary with its own sandbox: once per new setup run `opsquire doctor --boundary` from inside it and tell the
 operator if it says EXPOSED. Opsquire's own git commands in the home run with hooks off and refuse a repository
 whose config or attributes could run a command.
-Every run executes its own private copy of the files it checked, made from the run's `snapshot/` and removed when the
-run ends, so an edit after the run started never reaches it and nothing the script changes in its copy reaches any
-run's snapshot.
+Every run checks and executes its own private copy of its files, made from the run's `snapshot/` and removed when the
+run ends, so an edit after the run started never reaches it or blocks it, and nothing the script changes in its copy
+reaches any run's snapshot.
 
 Task and general folders hold regular files only: a symlink is never followed, and lint refuses a task with one (copy
 the file in instead).
@@ -31,8 +31,9 @@ the file in instead).
 ## Layout of the home
 
 ```
-tasks/YYYY-MM/YYYYMMDD-HHMM_<area>_<task>/   task: meta.json + main.py|main.sh (+ payload files, design.md)
-general/<area>_<verb-noun>/                   reusable script with arguments, called by tasks, never run directly
+tasks/YYYY-MM/YYYYMMDD-HHMM_<area>_<task>/   task: meta.json + main.py|main.sh (+ payload files, design.md), or
+                                              meta.json alone when it only runs a general script with arguments
+general/<area>_<verb-noun>/                   reusable script with arguments, run or called by tasks, never on its own
 offboarded/YYYY-MM/<task-id>/                 settled tasks that sat idle past the retention (see Offboarding)
 offboarded/general/<general-id>/              general scripts the operator took out by hand
 threads/<thread>.md                           a finished thread's one-paragraph result
@@ -50,6 +51,7 @@ repos.json                                    optional: repos agents may change 
 .repos/.clones/<repo>.git/                    opsquire's own clone of each registered repo; copies are its worktrees
 .repos/<ask-id>/<repo>/                       an ask's copies of those repos (not versioned)
 .repos/chat/<repo>-<id>/                      a copy made outside an ask, one per checkout, pruned when idle (not versioned)
+.repos/patches/<repo>-<id>.patch              unlanded edits of a chat copy that `repo prune` removed (not versioned)
 .worktrees/<ask-id>/<n>/                      a parallel piece's git worktree (not versioned)
 .reads/<author>.json                          the runs each agent has read (not versioned)
 LOCAL.md                                      local rules, appended to this contract
@@ -140,7 +142,9 @@ opsquire ui [--port N] [--open]      the operator's console in the browser (loca
 `<task>` may be the full id or any unique part of it. To answer "did it work", read `run.json`:
 `status`, `targets`, `last_error`, `results` (and `usage`: peak memory and CPU time of the script). Read the output (`opsquire log <run>`, never the file path: older logs are gzipped) only when you need detail.
 `last_error` names the cause: the exception line of a traceback your script reported with `sq.error`, joined to the
-failed target's message when one follows it. `dry` says which dry run covered an apply, or why it went without one.
+failed target's message when one follows it. A plan's `last_error` names the step that stopped it, then that step's
+own `last_error` on one line: `step 2 (<task-id>) ended failed: <the step's last_error>`.
+`dry` says which dry run covered an apply, or why it went without one.
 `waiting` (`question`, `since`) says a run is stopped at a prompt until the operator answers; `opsquire runs`, `wait`,
 `log` and the console show it. A run that ended with it set was stopped at that prompt.
 `origin` says where the run started: `console` (a job from `opsquire ui`), `terminal` (a command line typed in a
@@ -156,6 +160,9 @@ moved to the clock); the run's times are already corrected, and it is a warning 
    does) or a past task instead of duplicating it. `new` names general scripts that match the new task strongly
    ("maybe reuse general/<id>"): use them with `--uses`.
    The second time a task is needed, move its logic into `general/` with arguments.
+   When the task would only pass arguments to a general script, give it no code of its own: make it with `--script`
+   (step 2). `find` ("no code needed"), the catalog and `new` say which scripts allow it. Write a `main.py` only
+   when the task needs logic of its own.
 2. Scaffold: `opsquire new <area> <name> --purpose "..." [--changes-prod --rollback "..."]
    [--target a --target b] [--cred ENV=dotted.key] [--uses <general-id>] [--lang py|sh] [--json]`
    (`--general` for reusable scripts). Set `OPSQUIRE_AUTHOR` (e.g. `claude-code <session id>`) unless your agent's retinue entry names
@@ -173,10 +180,22 @@ moved to the clock); the run's times are already corrected, and it is a warning 
    `opsquire run <task-id> --apply` with no arguments walks every stage left: each stage's dry run, then its apply
    (its question shows that stage's plan), then the verify check once after the last, stopping at the first run
    that fails. Hand that over as one item (`handover <task-id> --apply`); `-- <stage>` runs one stage alone.
-3. Edit `main.py` / `main.sh`. Today Python (ruff + `mypy --strict`) and bash (shellcheck) are linted;
-   other languages need a linter wired into `opsquire/lint.py` first.
+   A task with no code of its own:
+   `opsquire new <area> <name> --purpose "..." --script <general-id> [--target a] -- <arguments>` makes a folder that
+   holds only meta.json, naming the general script the task runs (`script`) and the arguments it always gets
+   (`args`; those given after `--` at run or handover time follow them). There is nothing to edit or test: its lint
+   is its meta.json plus the script's own lint and tests, and it is handed over, run and recorded like any task
+   (`run.json` names the script and both sets of arguments). It changes production when the script does, and takes
+   its rollback and verify check from the script's meta.json. Changing `args` or the script calls for a new dry run,
+   as any changed code does. Only a general script whose meta.json says `"runnable": true` can be named: set that
+   on one whose entry does its work when run with arguments, never on a library that tasks load with `sq.use`. Such
+   a script says in its own meta.json what a task that runs it may do: `changes_prod` (it reads `OPSQUIRE_MODE` to
+   tell a dry run from the apply) and `verify`, the file of it that checks the result (its entry, when that handles
+   mode `verify`), which gets the same arguments.
+3. Edit `main.py` / `main.sh` (a task made with `--script` has neither). Today Python (ruff + `mypy --strict`) and
+   bash (shellcheck) are linted; other languages need a linter wired into `opsquire/lint.py` first.
 4. `opsquire lint <task>` must pass: ruff, `mypy --strict`, shellcheck, and every `test_*.py` (unittest) in the
-   task and in the general scripts it uses. The runner re-checks the exact files at run time and blocks on
+   task and in the general scripts it uses. The runner re-checks its own copy of the files at run time and blocks on
    failure. Write offline tests (no ssh, network or credentials) for any logic that decides what gets stopped,
    started or changed; a test file with no tests fails. Tests run isolated, on a copy of the files: no network,
    an empty HOME, no credentials or tokens in the environment, so a test that reaches for any of them fails. They
@@ -203,6 +222,11 @@ moved to the clock); the run's times are already corrected, and it is a warning 
    same scripts and arguments, is refused: read that record first, and only when production really needs it again
    pass `--again --why "..."`. `--withdraw` takes a handover back out. A task whose last run failed leaves the inbox
    until it is handed over again, with its fix described in `--changed`.
+   When a live run holds a lock the handed-over run would meet, `handover` says so on stderr in the run's own words
+   and `--json` lists those runs under `locked_by`: `targets locked by ...` (the run waits in line until it ends) or
+   `another apply is changing these targets: ...` (the apply is refused until it ends). It is a warning, never a
+   refusal, since the lock may be gone when the operator runs it: say which goes first, or put related work in one
+   plan. `opsquire ask` says the same under its answer, with the task's id, for every RUN line it records.
    An apply needs a dry run that finished ok with the same scripts and the same arguments: without one
    `opsquire run <task-id> --apply` is refused (status `blocked`, nothing ran) and `opsquire handover --apply` is not
    recorded, both naming the dry run to do first. So after any edit, and for every argument set (each stage of a
@@ -264,8 +288,9 @@ a thread ends, write its one-paragraph result to `threads/<thread>.md` in the ho
 what remains. That paragraph, not the run records, is what the handover reads.
 
 `opsquire threads` and the UI also show what a task's record suggests: an apply that ran ok and awaits `close`; a
-closed changing task whose design.md has no `## Result`; a task never run for a week, or failed and untouched for
-three days; a newer task in the same area using the same scripts (superseded?); a task run many times per success.
+changing task closed done or partial whose design.md has no `## Result`; a task never run for a week, or failed and
+untouched for three days; a newer task in the same area using the same scripts (superseded?); a task run many times
+per success.
 They are suggestions with their evidence; acting on them (close, fix, supersede) is the agent's or operator's call.
 
 ### Plans: several tasks, one command
@@ -285,6 +310,9 @@ progress bar. The operator can also link inbox items into a schedule from the co
   it was in counts as done only if its own run (and its verify check) ended ok; otherwise the next pre-run and apply
   say it was interrupted mid-run last time and run it again. `--from-start`
   runs every step again. `opsquire run <plan> --verify` runs every step's verify check.
+- A pre-run keeps, instead of running it again, a step that an earlier pre-run since the plan's last apply ran ok
+  with the same files and arguments (the rule a task's own apply follows for its dry run); the record names that
+  pre-run (`reused_from`). `--from-start` runs every step.
 
 - Before step 1, the plan checks every step's credentials and, unless it runs from a pre-run (whose steps were linted
   when they ran), their lint, and locks the union of the targets of the steps it runs and, for an apply, of their
@@ -293,7 +321,8 @@ progress bar. The operator can also link inbox items into a schedule from the co
 - Steps run in order; each leaves its own normal run record (`plan_run` links it to the plan's record,
   which lists the steps). The plan stops at the first step that is not `ok`; the rest are `skipped`.
 - In a step's meta entry: `"args": [...]` passes arguments, `"verify": true` marks a check whose dry-run
-  result is meaningless (it sees the state before the change; the plan record warns), and
+  result is meaningless (it sees the state before the change): in the pre-run it runs and is recorded, but a
+  failed or partial result only warns and neither stops the pre-run nor blocks the apply, and
   `"on_failure": "<task-id>"` names a rollback task that runs only in apply mode, only when that step
   `failed` or was `partial`, with its own confirms. Nothing is rolled back automatically otherwise.
 - Plans do not nest, take no `--` arguments, and their targets and `changes_prod` must match their steps.
@@ -305,22 +334,25 @@ progress bar. The operator can also link inbox items into a schedule from the co
 | `schema` | always `1` |
 | `id`, `kind`, `area`, `created`, `author` | identity; `id` equals the folder name |
 | `purpose` | the why; one or two sentences |
-| `entry` | `main.py` or `main.sh` |
+| `entry` | `main.py` or `main.sh`; `""` for a task that runs a general script (`script`) |
+| `script`, `args` | optional, tasks with no code of their own: the general script the task runs in place of an entry (marked `runnable`, and listed in `uses`) and the arguments it always gets, a list of strings; those after `--` follow them. `changes_prod` equals the script's, and `verify` is the script's or unset |
+| `runnable` | optional, general scripts: `true` when its entry does its work when run with arguments, so a task may name it in `script`; left out on a library |
 | `interpreter` | optional python for `main.py` (e.g. a project venv that has the needed packages); default is the python opsquire runs on, never whatever `python3` is first on PATH; a library a script imports there must be listed in the home's `requirements.txt` (add it when you add the import). Recorded in `run.json` |
 | `changes_prod` | `false` = read-only (mode `read`); `true` = modes `dry` (default) and `apply` |
 | `targets` | every host/service/system the script touches, never fewer: used for locks, per-target status and the operator's tiers (see Tiers and auto-run). `/` names a part of one (`node1/nginx`, `node1/worker:api`): parts of one host lock separately, the host locks them all. Name the part when the task touches only that program; name the host when it restarts or changes what other programs there depend on |
 | `lock`, `lock_reason` | `exclusive` (default for changes), `shared` (default for read-only; a read then takes a `read` hold, see Locks), or `none`. `none` needs a reason; so does `shared` on a changing task |
 | `credentials` | `{"ENV_NAME": "dotted.key"}`; the runner reads the credentials file (`OPSQUIRE_CREDS`, default `~/.creds`) and passes only these. Ask the operator for key names, never values |
-| `uses` | general scripts this task calls (`$OPSQUIRE_GENERAL/<id>/main.py`); those a used general script lists in its own `uses` come too. A run brings only these: a task whose scripts name a general script no `uses` lists fails lint and the runner refuses it |
+| `uses` | general scripts this task runs (`script`) or calls (`$OPSQUIRE_GENERAL/<id>/main.py`); those a used general script lists in its own `uses` come too. A run brings only these: a task whose scripts name a general script no `uses` lists fails lint and the runner refuses it |
 | `rollback` | how to undo (lint refuses `read-only` or `none` on a changing task), or `read-only` |
 | `links` | chat threads, PRs, incident links |
 | `superseded_by`, `superseded`, `abandoned_reason`, `reopened` | written by `supersede`, `close` and `reopen`: who decided, when and why |
 | `thread` | optional: the thread (story) this task belongs to, kebab-case; inferred when absent |
 | `stages` | optional, changing tasks that run in stages: the first argument of each stage, in order (`["build", "deploy"]`; a run with no arguments is the first stage). The inbox offers each stage's dry run and apply with that argument, and the verify check and the automatic close wait for the last stage |
 | `holds` | optional, general scripts: the copied code this library replaces, as `opsquire tend` names each place (`<folder>/<file>:<line>`), so tend counts those copies as held |
-| `verify` | changing tasks: the read-only check script (`verify.py` or `verify.sh`) that says whether the intended state is live |
+| `timeout_s`, `max_output_mb` | optional limits, positive numbers: past `timeout_s` seconds the script and everything it started get SIGINT, then SIGTERM 10 s later, then SIGKILL 10 s after that, and the run ends `timed_out`; once `output.log` passes `max_output_mb`, further script output is dropped (one line says so), the run goes on and `run.json` holds `output_truncated: true`. Unset means no limit; in a plan, each step's own limits apply to it |
+| `verify` | changing tasks: the read-only check script (`verify.py` or `verify.sh`) that says whether the intended state is live; on a `runnable` general script, the file of it that checks what its entry changed, for the tasks that run it |
 | `judged` | written by `opsquire judge` when it keeps a task open or asks for the check: decision, note, by, when |
-| `steps` | plans only: `[{"task": id, "args": [...], "verify": bool, "on_failure": id}]`; a plan has `entry: ""` and no credentials, uses or interpreter |
+| `steps` | plans only: `[{"task": id, "args": [...], "verify": bool, "on_failure": id}]`; a plan has `entry: ""` and no credentials, uses, interpreter or limits |
 | `archived` | `{"note": ..., "history": [{when, by, command, source, outcome}]}` for scripts that ran before opsquire; kept byte-for-byte, never linted or runnable |
 
 ### What a script gets
@@ -331,7 +363,9 @@ Environment: `OPSQUIRE_MODE` (`read`, `dry`, `apply` or `verify`), `OPSQUIRE_RUN
 `sq.TARGETS` holds the targets as declared, parts included (`node1/nginx`), for per-target status; connect to
 machines through `sq.HOSTS` (bash `sq_hosts`), the machines behind the targets. Lint warns when a task names a part
 and one of its scripts reads `sq.TARGETS`.
-Arguments after `--` in `opsquire run <task> -- ...` are passed through. A dry run must not change anything. The
+Arguments after `--` in `opsquire run <task> -- ...` are passed through. A general script that a task runs
+(`script`) gets all of this as the task's own entry would, its arguments being the task's `args` and then those
+after `--`, and the credentials its own meta.json declares besides the task's. A dry run must not change anything. The
 script runs from a private copy of its files that is removed when the run ends: report what must last as events,
 never as files beside it.
 
@@ -357,6 +391,10 @@ sq.run(main, cleanup=undo_scratch)  # bash: redefine sq_cleanup() after sourcing
 
 Remote payload (no helpers): `print("@@OPSQUIRE " + json.dumps({"event": "target", "target": "db2", "status": "ok", "msg": "..."}), flush=True)`.
 
+The fields after the message may come from any dict (`sq.data("facts", **row)`). One named like a key the event or
+its record already has (`event`, `msg`, `level`, a target event's `target` and `status`, the record's `ts`, `seq`,
+`run_id` and `src`) is kept beside it with `_` after its name (`msg_`), never in its place.
+
 An input that takes long to read and barely changes before the apply (a service's whole audit log, say) need not be
 read twice: in the dry run, `sq.save("history", obj)` keeps it (JSON-able) with the dry run's record; in the apply,
 `history = sq.load("history", max_age="2h")` gives it back, or None when that dry run kept none, it is too old, or it is
@@ -365,8 +403,9 @@ arguments) gets it, both records list what was kept and used, and kept inputs go
 anything cheap or live (the target's current state) in the apply as before.
 
 To call a general script from Python, `deploy = sq.use("<general-id>")` gives its main.py as a module (another
-file of it with `sq.use("<id>", "<name>")`), loaded once, its folder on sys.path so its own imports work, in runs
-and in the task's tests alike. List the general in `uses`; never copy importlib or sys.path code for this.
+file of it with `sq.use("<id>", "<name>")`), loaded once (worker threads may all call it), its folder on sys.path so
+its own imports work, in runs and in the task's tests alike. List the general in `uses`; never copy importlib or
+sys.path code for this.
 
 A payload piped to a remote `python -u -` can still import shared code: pipe `sq.bundle(payload, *module_files)`
 instead of the payload's text. Each module file (typically a library in a general script the task `uses`, such as
@@ -442,9 +481,11 @@ opsquire repo list                                          registered repos
 opsquire repo clone [<repo>]                                make opsquire's clone of each repo, or fetch it
 opsquire repo checkout <repo>                               a copy of origin/<base> under .repos/; prints its path
 opsquire repo checkout <repo> --base <branch>               a copy of another branch (e.g. a colleague's PR)
+opsquire repo checkout <repo> --reuse                       this session's newest copy again, to go on with its change
+opsquire repo sync <copy>                                   move the copy and its edits to the tip of its base
 opsquire repo overlap <copy>                                open PRs of others that change the same files
 opsquire repo pr <copy> --title "..." --body-file <file>    GitHub-signed commit of the copy's changes + open the PR
-opsquire repo prune [--days N] [--dry]                      remove chat copies idle past the retention (see below)
+opsquire repo prune [--days N] [--dry]                      settle chat copies idle past the retention (see below)
 ```
 
 - The copy is a detached git worktree of opsquire's own clone of the repo (`.repos/.clones/<repo>.git`), at
@@ -458,21 +499,44 @@ opsquire repo prune [--days N] [--dry]                      remove chat copies i
   Running it again with the same title after more edits adds a commit with only what changed since and keeps the
   same PR. A different title on a copy that already has a branch is refused: start a new PR from a new checkout,
   or pass `--branch <that branch>` to add to the earlier PR on purpose.
+- `repo pr` refuses while the copy has new files its .gitignore hides (a wholly ignored new folder shows as one
+  `dir/` entry) and prints each one: `git -C <copy> add -f <path>` puts one in the commit, `--leave-out <path>` (once
+  per path) leaves it out on purpose, e.g. build output such as `target/`.
 - `--base <branch>` copies that branch instead; `repo pr` then opens its PR against it, or with `--branch <that same
   branch>` commits straight onto it (its open PR, if any, gets the commit; with none, `--body-file` becomes the
   commit description). Committing onto it only succeeds while its head is still the commit the copy was made from
-  (or this copy's last push); if it moved, check out again. Only push onto someone else's branch when the operator
-  asked for it. Never onto the repo's own base.
+  (or this copy's last push); if it moved, `opsquire repo sync <copy>` moves the copy onto it. Only push onto
+  someone else's branch when the operator asked for it. Never onto the repo's own base.
 - Read code from a copy, not the operator's checkout, which may be old: `repo list` shows where each stands against
-  origin, and `repo checkout` warns when it could not fetch the clone and its copy is behind.
+  origin, and `repo checkout` warns when its copy is behind the remote and names the `repo sync` that moves it.
+- `opsquire repo sync <copy>` moves a copy to the current tip of its base branch: your uncommitted edits are merged
+  onto it (three-way) and `repo pr` compares with that commit from then on. Never move a copy with `git checkout`,
+  `pull` or `rebase`: `repo pr` would push everything the base gained as your change. On conflicts it exits 1 and
+  lists the files, which hold conflict markers: edit each one, run `git -C <copy> add <path>` for it, and `repo pr`
+  refuses the copy until none is left. If the copy already has a PR, the next `repo pr` moves that PR's branch onto
+  the new base as one commit with all of the copy's changes (the branch's earlier commits leave it; the PR stays).
+  It refuses when the branch has commits this copy did not push; `--branch <new-name>` then opens a new PR.
 - `opsquire repo overlap <copy>` lists open PRs that change the files your copy changes; read them before building on
   the same code. `repo pr` warns about the same PRs and never blocks on them.
 - Inside an ask, `repo checkout` reuses the ask's one copy per repo. Outside an ask (a chat session) every
-  `repo checkout` makes a new copy and prints its path; use that path, never another session's copy.
-- Chat copies idle for the offboarding retention (7 days by default) are removed by the daily sweep that rides `new`,
-  `lint` and `run` (or `opsquire repo prune`) when every edit in them is on GitHub or they were never edited; a copy
-  with unpushed edits stays and the sweep names it. To add to an older PR after its copy is gone, check out its
-  branch with `--base` and push with `--branch`.
+  `repo checkout` makes a new copy and prints its path; use that path, never another session's copy. Subagents of
+  one session each check out their own.
+- `opsquire repo checkout <repo> --reuse` returns the newest copy your own session made of that repo and base
+  (sessions are told apart by `OPSQUIRE_AUTHOR`, or the `session_env` of your retinue entry) and says so on stderr.
+  It is only for going on with that copy's change, e.g. after losing its path: never for a second change, and never
+  from subagents working side by side. Once the copy's PR is merged or closed it gives a new copy at the current
+  base instead, as it does when the session has no copy or is not known. A plain checkout names the copy the
+  session already has, in case you meant to go on in it.
+- Chat copies idle for the offboarding retention (7 days by default) are settled by the daily sweep that rides `new`,
+  `lint` and `run` (or `opsquire repo prune`; `--dry` lists what would happen, `--json` gives each copy's `case`).
+  A copy whose every edit is on GitHub, or that was never edited, is removed. A copy with edits that are not stays
+  and is named while its PR is open or the PR's state cannot be read. Once its PR is merged or closed, or when it
+  has no PR, those edits are saved as `.repos/patches/<copy name>.patch` (everything `repo pr` would commit, under a
+  header with repo, base, base commit, PR and time) and the copy is removed; it stays if the patch cannot be written.
+  A saved patch is removed 90 days after it was written.
+  `repo pr`, `repo sync` and `repo overlap` on a removed copy's path name the patch: to go on, check out again and
+  run `git -C <new copy> apply --3way <patch>`. To add to an older PR after its copy is gone, check out its branch
+  with `--base` and push with `--branch`.
 - PRs open ready for review, config repos included; follow the repo's PR conventions (for config repos, call
   out risky fields). Opsquire never merges or deploys; a base branch that auto-deploys gets a warning.
 - Hand over each PR with a `PR: <url>` line. An ask removes its copies when it ends `ok`; a waiting or interrupted
@@ -561,8 +625,9 @@ Agents are configured in `retinue.json`, not code. An entry has `enabled`, `argv
 (the API key's variable: set means API-key billing, unset a plan), optional `session_env` (the variable that holds
 the agent's session id in its shells: with `OPSQUIRE_AUTHOR` unset, the author is `<agent> <session id>`), optional `tools` (the approval server's
 arguments), and `output`: `claude-stream-json` (live tool
-progress, session id, cost, tokens), `codex-json` (`codex exec --json`: live commands, thread id, tokens, no cost) or
-`text` (whole stdout is the answer). Both JSON formats hold the agent to the boundary check as its first step. New
+progress, session id, cost, tokens), `codex-json` (`codex exec --json`: live commands, thread id, tokens, no cost),
+`opencode-json` (`opencode run --format json`: each tool once it ran, session id, cost, tokens) or
+`text` (whole stdout is the answer). The JSON formats hold the agent to the boundary check as its first step. New
 output formats are one parser function in `opsquire/ask.py`. Optional `limit_re` recognises the agent's own words for
 a reached usage limit in a failed turn, with an `at` group for the wall-clock reset time and a `tz` group for its
 zone (else `limit_tz`, where `local` is this machine's): the ask ends `limited`
@@ -582,9 +647,9 @@ General script (derived from its last lint): `lint-ok` (passed on the current fi
 `opsquire lint <general-id>` lints one directly: lint a general script after every edit, so the catalog never shows
 `unchecked` for a script other tasks rely on.
 
-Run: `running`, `ok`, `partial` (some targets failed), `failed`, `aborted` (answered no),
-`interrupted` (Ctrl-C, terminal closed, or runner vanished), `blocked` (lint, lock or missing
-credential; nothing ran). `opsquire run` and `opsquire wait` exit 0 ok, 1 failed/partial, 2 blocked,
+Run: `running`, `ok`, `partial` (some targets failed), `failed`, `timed_out` (ran past `timeout_s`),
+`aborted` (answered no), `interrupted` (Ctrl-C, terminal closed, or runner vanished), `blocked` (lint, lock or missing
+credential; nothing ran). `opsquire run` and `opsquire wait` exit 0 ok, 1 failed/partial/timed_out, 2 blocked,
 3 aborted, 130 interrupted; `wait` exits 124 on timeout. After an ok apply, `opsquire run` exits with the status of
 the verify check that follows it, and `wait` reports that check.
 

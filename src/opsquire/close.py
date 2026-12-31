@@ -48,9 +48,10 @@ def close_task(query: str, outcome: str, note: str, run: str | None = None, by: 
     ledger.append("close", {"task": task.id, "outcome": record})
     notes: list[str] = []
     design = task.folder / "design.md"
-    if not design.is_file():
+    happened = outcome != "abandoned"
+    if happened and not design.is_file():
         notes.append("note: no design.md; the decisions behind this task are not recorded")
-    elif not has_result(task):
+    elif happened and not has_result(task):
         notes.append("note: design.md has no '## Result' section; add one saying what ended up live")
     note_commit = commit_quietly(home_dir(), [task.folder], f"closed {outcome}: {task.id}")
     if note_commit:
@@ -111,7 +112,7 @@ def supersede_task(query: str, by_query: str, note: str = "") -> dict[str, Any]:
 REOPENED_KEYS = ("outcome", "abandoned_reason", "superseded_by", "superseded")
 
 
-def reopen_task(query: str, note: str) -> dict[str, Any]:
+def reopen_task(query: str, note: str, by: str = "") -> dict[str, Any]:
     """Undo a close or a supersession (an expiry that was wrong, say): the task is open again and what it was is
     kept in `reopened`."""
     task = open_task_for_decision(query, "reopen")
@@ -121,7 +122,7 @@ def reopen_task(query: str, note: str) -> dict[str, Any]:
     note = note.strip()
     if not note:
         raise OpsquireError("--note is empty: say why it is open again")
-    record = {"by": author(), "at": iso(now()), "note": note, "was": was}
+    record = {"by": by or author(), "at": iso(now()), "note": note, "was": was}
     raw = {k: v for k, v in task.raw.items() if k not in REOPENED_KEYS}
     raw["reopened"] = record
     write_json(task.folder / "meta.json", raw)

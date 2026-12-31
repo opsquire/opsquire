@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import sys
@@ -56,6 +57,7 @@ from .model import (
     OpsquireError,
     Task,
     attach_zone,
+    clip,
     code_version,
     config_path,
     configured_time_zone,
@@ -72,6 +74,7 @@ from .model import (
     now,
     pin_home,
     resolve_task,
+    runnable_script,
     runs_dir,
     shared_home,
     shown,
@@ -146,6 +149,32 @@ def report_shared_targets(targets: list[str], exclude: str = "") -> list[dict[st
             file=sys.stderr,
         )
     return waiting
+
+
+def report_locked_targets(task: Task, mode: str, about: str = "") -> list[dict[str, Any]]:
+    """Tell the agent which live runs hold a lock the handed-over run would meet now. Only a warning: the lock may be
+    gone when the operator runs it."""
+    assert task.meta
+    kind = locks.run_lock(mode, task.meta.lock)
+    held = locks.blocking(task.meta.targets, kind) if kind != "none" else []
+    applying = [h for h in held if locks.is_apply(h)] if mode == "apply" else []
+    named = applying or held
+    desc = "; ".join(h.described() for h in named)
+    if applying:
+        print(
+            f"opsquire: {about}another apply is changing these targets: {desc}. Until it ends, this apply is refused",
+            file=sys.stderr,
+        )
+    elif held:
+        print(f"opsquire: {about}targets locked by {desc}. Until it ends, this run waits in line", file=sys.stderr)
+    return [h.who() for h in named]
+
+
+def report_locked_run_lines(handed: list[str]) -> None:
+    for task in map(resolve_task, handed):
+        mode = (task.raw.get("handover") or {}).get("mode")
+        if mode:
+            report_locked_targets(task, mode, f"{task.id}: ")
 
 
 def refuse_unread(task_id: str | None) -> None:
@@ -259,6 +288,7 @@ def cmd_new(a: argparse.Namespace) -> int:
         raise OpsquireError(f"{folder} already exists")
     if a.general and (home_dir() / OFFBOARDED / "general" / name).exists():
         raise OpsquireError(f"{name} exists and is offboarded: `opsquire restore {name}` brings it back")
+    script = script_to_run(a)
     stages = a.stage or []
     if stages and (len(stages) < 2 or len(set(stages)) != len(stages) or not all(STAGE_RE.match(x) for x in stages)):
         raise OpsquireError("nothing created: --stage takes two or more distinct lowercase names, in order")
@@ -273,7 +303,7 @@ def cmd_new(a: argparse.Namespace) -> int:
     try:
         folder.parent.mkdir(parents=True, exist_ok=True)
         staging.mkdir()
-        build_task(a, name, t, staging)
+        build_task(a, name, t, staging, script)
         staging.rename(folder)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
@@ -289,6 +319,12 @@ def cmd_new(a: argparse.Namespace) -> int:
     reuse = [] if a.general or a.plan else reuse_candidates(a.area, a.name, a.purpose, a.uses or [])
     for hit in reuse:
         print(f"opsquire: maybe reuse general/{hit['id']}: {hit['purpose']}", file=sys.stderr)
+    for gid in [] if a.general or a.plan or a.script else runs_as_task([*(a.uses or []), *(h["id"] for h in reuse)]):
+        print(
+            f"opsquire: general/{gid} runs as a task with no code: when this task would only pass it arguments, make "
+            f"it with `--script {gid} -- <arguments>` instead",
+            file=sys.stderr,
+        )
     tell_author()
     if a.json:
         out = {"id": name, "path": str(folder), "waiting_on_same_target": waiting}
@@ -296,27 +332,56 @@ def cmd_new(a: argparse.Namespace) -> int:
     return 0
 
 
-def build_task(a: argparse.Namespace, name: str, t: dt.datetime, folder: Path) -> None:
+def runs_as_task(general_ids: list[str]) -> list[str]:
+    """Of these general scripts, those a task can run with no code of its own (marked `runnable`)."""
+    metas = {gid: load_task(home_dir() / "general" / gid).meta for gid in general_ids}
+    return [gid for gid, meta in metas.items() if meta and meta.runnable]
+
+
+def script_to_run(a: argparse.Namespace) -> Meta | None:
+    """The general script a task made with --script runs in place of an entry of its own, with the arguments after
+    -- as its fixed ones. The task takes what only the script can say from the script's meta.json: whether it changes
+    production, and unless the command line says otherwise, how to undo it and the python it runs on."""
+    if not a.script:
+        if a.script_args:
+            raise OpsquireError("nothing created: arguments after -- are the fixed arguments of --script <general-id>")
+        return None
+    if a.general or a.plan:
+        raise OpsquireError("nothing created: --script makes a task; it does not go with --general or --plan")
+    script = runnable_script(a.script)
+    if a.changes_prod and not script.changes_prod:
+        raise OpsquireError(
+            f"nothing created: general/{a.script} only reads (changes_prod in its meta.json), and a task that only "
+            f"runs it does the same: leave out --changes-prod, or correct general/{a.script}/meta.json"
+        )
+    a.changes_prod, a.rollback = script.changes_prod, a.rollback or script.rollback
+    a.interpreter = a.interpreter or script.interpreter
+    a.uses = list(dict.fromkeys([*(a.uses or []), a.script]))
+    return script
+
+
+def build_task(a: argparse.Namespace, name: str, t: dt.datetime, folder: Path, script: Meta | None = None) -> None:
     if a.thread and not THREAD_RE.match(a.thread):
         raise OpsquireError("--thread must be a lowercase kebab-case name of at most 40 characters")
     if a.plan:
         build_plan(a, name, t, folder)
         return
-    entry = f"main.{a.lang}"
-    if a.lang == "py":
-        shape = "main" if a.changes_prod else "read"
-        shutil.copyfile(TEMPLATES_DIR / f"{shape}.py", folder / entry)
-        if a.changes_prod and not a.general:
-            shutil.copyfile(TEMPLATES_DIR / "test_main.py", folder / "test_main.py")
-    else:
-        shutil.copyfile(TEMPLATES_DIR / entry, folder / entry)
-    if not a.general:
-        design = (TEMPLATES_DIR / "design.md").read_text()
-        write_text(folder / "design.md", design.replace("{id}", name).replace("{purpose}", a.purpose))
-    verify = None
-    if a.changes_prod and not a.general and not a.no_verify:
-        verify = f"verify.{a.lang}"
-        shutil.copyfile(TEMPLATES_DIR / verify, folder / verify)
+    entry = "" if script else f"main.{a.lang}"
+    verify = script.verify if script and not a.no_verify else None
+    if not script:
+        if a.lang == "py":
+            shape = "main" if a.changes_prod else "read"
+            shutil.copyfile(TEMPLATES_DIR / f"{shape}.py", folder / entry)
+            if a.changes_prod and not a.general:
+                shutil.copyfile(TEMPLATES_DIR / "test_main.py", folder / "test_main.py")
+        else:
+            shutil.copyfile(TEMPLATES_DIR / entry, folder / entry)
+        if not a.general:
+            design = (TEMPLATES_DIR / "design.md").read_text()
+            write_text(folder / "design.md", design.replace("{id}", name).replace("{purpose}", a.purpose))
+        if a.changes_prod and not a.general and not a.no_verify:
+            verify = f"verify.{a.lang}"
+            shutil.copyfile(TEMPLATES_DIR / verify, folder / verify)
     meta = Meta(
         id=name,
         kind="general" if a.general else "task",
@@ -337,6 +402,8 @@ def build_task(a: argparse.Namespace, name: str, t: dt.datetime, folder: Path) -
         thread=a.thread,
         verify=verify,
         stages=a.stage,
+        script=script.id if script else None,
+        args=a.script_args if script else None,
     )
     write_json(folder / "meta.json", meta.to_json())
 
@@ -604,10 +671,13 @@ def cmd_handover(a: argparse.Namespace) -> int:
     targets = task.meta.targets if task.meta else []
     if a.json:
         waiting = report_shared_targets(targets, task.id)
-        emit({"id": task.id, "command": cmd, "handover": entry, "waiting_on_same_target": waiting}, True)
+        locked = report_locked_targets(task, mode)
+        out = {"id": task.id, "command": cmd, "handover": entry, "waiting_on_same_target": waiting, "locked_by": locked}
+        emit(out, True)
     else:
         print(f"handed over: {cmd}\n  in the inbox until it runs" + (f"; why: {entry['why']}" if entry["why"] else ""))
         report_shared_targets(targets, task.id)
+        report_locked_targets(task, mode)
     tell_author()
     return 0
 
@@ -674,7 +744,7 @@ def cmd_inbox(a: argparse.Namespace) -> int:
 
 def cmd_show(a: argparse.Namespace) -> int:
     task = resolve_task(a.task, offboarded=True)
-    data = summarize(task) | {"meta": task.raw, "run_history": runs_for(task.id)}
+    data: dict[str, Any] = summarize(task) | {"meta": task.raw, "run_history": runs_for(task.id)}
     reads.mark_records(handover.author(), data["run_history"])
     if a.json:
         emit(data, True)
@@ -683,6 +753,8 @@ def cmd_show(a: argparse.Namespace) -> int:
     if task.errors:
         print("\nmeta errors:\n  " + "\n  ".join(task.errors))
     print(f"\nstatus: {data['status']}   folder: {task.folder}")
+    if task.meta and task.meta.script:
+        print(f"runs: general/{task.meta.script} {shlex.join(task.meta.args or [])}".rstrip())
     emit(None, False, run_table(data["run_history"]))
     return 0
 
@@ -820,9 +892,10 @@ def print_rows(rows: list[list[str]], details: list[str]) -> None:
 
 
 def how_note(hit: dict[str, Any], zone: str) -> str:
-    """How to call a general script, in one line: its arguments, the latest ok run of a task using it, the typical
-    duration, and its latest failure."""
-    parts = [f"args: {clip(hit['usage'], 100)}"] if hit["usage"] else []
+    """How to call a general script, in one line: whether a task can run it with no code of its own, its arguments,
+    the latest ok run of a task using it, the typical duration, and its latest failure."""
+    parts = [f"no code needed: new <area> <name> --script {hit['id']} -- <args>"] if hit["runnable"] else []
+    parts += [f"args: {clip(hit['usage'], 100)}"] if hit["usage"] else []
     if not hit["usage"] and hit["doc"]:
         parts.append(f"API: docs/{hit['id']}.md")
     ex = hit["example"]
@@ -836,12 +909,6 @@ def how_note(hit: dict[str, Any], zone: str) -> str:
         why = clip(str(fail["last_error"] or "failed"), 50)
         parts.append(f"last failed {shown(fail['started'], zone, seconds=False)}: {why}")
     return "; ".join(parts) if parts else "no args, runs or doc recorded"
-
-
-def clip(text: str, width: int) -> str:
-    """Text on one line, cut to `width` with "..." when longer."""
-    flat = " ".join(text.split())
-    return flat if len(flat) <= width else flat[: width - 3].rstrip() + "..."
 
 
 def print_eval(result: dict[str, Any], as_json: bool) -> int:
@@ -945,7 +1012,7 @@ def sweep_after_command() -> None:
         except (OpsquireError, OSError) as e:
             print(f"opsquire: chat repo copies not pruned this time: {str(e).splitlines()[0]}", file=sys.stderr)
             return
-        if any(not c.get("leftover") for c in pruned["removed"]) or pruned["kept"]:
+        if any(not c.get("leftover") for c in pruned["removed"]) or pruned["kept"] or pruned["expired"]:
             sys.stderr.write("opsquire: ")
             print_prune(pruned, keep_days(), False, sys.stderr)
 
@@ -956,6 +1023,13 @@ def cmd_approve_server(a: argparse.Namespace) -> int:
 
     agent = pick_agent(a.agent or None)[1]
     approve.serve(a.ask, {**(agent.get("tools") or {}), "allowed": agent.get("allowed_tools") or []})
+    return 0
+
+
+def cmd_mcp(a: argparse.Namespace) -> int:
+    from . import mcp
+
+    mcp.serve()
     return 0
 
 
@@ -1018,6 +1092,7 @@ def cmd_ask(a: argparse.Namespace) -> int:
     )
     if res.pieces:
         print(res.text.strip())
+        report_locked_run_lines(res.handed)
         if res.interrupted or res.waiting:
             print(f"\nopsquire: continue with: opsquire ask --resume {res.ask_id}", file=sys.stderr)
         if res.cost_usd:
@@ -1036,6 +1111,7 @@ def cmd_ask(a: argparse.Namespace) -> int:
         )
         return 1
     print(res.text.strip(), flush=True)
+    report_locked_run_lines(res.handed)
     if res.limited:
         when = f"it resets at {res.resets_at}" if res.resets_at else "its reset time could not be read"
         print(
@@ -1179,8 +1255,10 @@ def cmd_repo(a: argparse.Namespace) -> int:
     if a.action == "checkout":
         if not a.target:
             raise OpsquireError("say which repo: opsquire repo checkout <name>")
-        copy = repos.checkout(a.target, a.base)
+        copy, note = repos.checkout(a.target, a.base, a.reuse)
         print(copy)
+        if note:
+            print(f"opsquire: {note}", file=sys.stderr)
         stale = repos.stale_copy_note(copy)
         if stale:
             print(f"opsquire: WARNING: {stale}", file=sys.stderr)
@@ -1197,6 +1275,20 @@ def cmd_repo(a: argparse.Namespace) -> int:
             return 0
         print_prune(pruned, days, a.dry, sys.stdout)
         return 0
+    if a.action == "sync":
+        if not a.target:
+            raise OpsquireError("say which copy: opsquire repo sync <copy-path>")
+        copy = Path(a.target).expanduser().resolve()
+        moved = repos.sync(copy)
+        if a.json:
+            emit(moved, True)
+        elif moved["from"] == moved["to"]:
+            print(f"{copy} is already at the tip of {moved['base']} ({moved['to'][:10]})")
+        else:
+            print(f"{copy} moved from {moved['from'][:10]} to the tip of {moved['base']} ({moved['to'][:10]})")
+        if moved["conflicts"]:
+            print(f"opsquire: {repos.conflict_note(copy, moved['conflicts'])}", file=sys.stderr)
+        return 1 if moved["conflicts"] else 0
     if a.action == "overlap":
         if not a.target:
             raise OpsquireError("say which copy: opsquire repo overlap <copy-path>")
@@ -1206,7 +1298,9 @@ def cmd_repo(a: argparse.Namespace) -> int:
     if not a.target or not a.title:
         raise OpsquireError('opsquire repo pr <copy-path> --title "..." --body-file <file>')
     body = Path(a.body_file).read_text() if a.body_file else ""
-    result = repos.open_pr(Path(a.target).expanduser().resolve(), a.title, body, a.branch)
+    result = repos.open_pr(Path(a.target).expanduser().resolve(), a.title, body, a.branch, a.leave_out or ())
+    for path in result["left_out"]:
+        print(f"opsquire: left out: {path} (ignored by .gitignore, named with --leave-out)", file=sys.stderr)
     if result["auto_deploy_base"]:
         print(f"opsquire: WARNING: {result['base']} auto-deploys; merging this PR deploys it", file=sys.stderr)
     mine = {*result["changed"], *result["deleted"]}
@@ -1229,9 +1323,22 @@ def print_prune(pruned: dict[str, list[dict[str, Any]]], days: float, dry: bool,
     freed = repos.size_text(sum(c["bytes"] for c in copies))
     verb = "would remove" if dry else "removed"
     print(f"{verb} {len(copies)} chat repo copies idle {days_text(days)}+ days ({freed})", file=out)
+    for c in copies:
+        if c.get("patch"):
+            why = "no PR" if c["case"] == "pr-none" else f"PR {c['case'][3:]}"
+            print(f"  {'would save' if dry else 'saved'} the edits of {c['path']} ({why}) in {c['patch']}", file=out)
     for c in pruned["kept"]:
-        what = "base commit unreadable" if c["unpushed"] is None else f"unpushed: {', '.join(c['unpushed'][:5])}"
+        if c["unpushed"] is None:
+            what = "base commit unreadable"
+        elif c["case"] == "patch-failed":
+            what = f"its edits could not be saved: {c['error']}"
+        else:
+            state = "PR open" if c["case"] == "pr-open" else "PR state not readable"
+            what = f"{state}, unpushed: {', '.join(c['unpushed'][:5])}"
         print(f"  kept {c['path']} ({what})", file=out)
+    if pruned["expired"]:
+        gone = f"{verb} {len(pruned['expired'])} saved patches older than {repos.PATCH_KEEP_DAYS} days"
+        print(f"  {gone}: {', '.join(Path(p['path']).name for p in pruned['expired'])}", file=out)
 
 
 def overlap_table(overlaps: list[dict[str, Any]]) -> list[list[str]]:
@@ -1264,8 +1371,8 @@ def cmd_piece(a: argparse.Namespace) -> int:
         elif landing.merged:
             extra = "" if landing.tasks else "; no task or general script changed"
             print(f"piece {landing.piece}: landed in the home{extra}")
-            for tid, state in landing.tasks.items():
-                print(f"  {tid}: {state}")
+            for tid, outcome in landing.tasks.items():
+                print(f"  {tid}: {outcome}")
         else:
             print(f"piece {landing.piece}: NOT landed, conflicts in: " + ", ".join(landing.conflicts))
             print("  resolve the markers in the worktree keeping both intents, lint, then `opsquire piece land` again")
@@ -1370,6 +1477,9 @@ def judge_due(a: argparse.Namespace) -> int:
 
 def cmd_ui(a: argparse.Namespace) -> int:
     pin_home()
+    # A shell starts a background job with SIGINT ignored, and the runs this console starts would inherit that.
+    if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
 
     def ready(login: str) -> None:
         print(f"opsquire ui: {url(a.port)}  (home {home_dir()}; Ctrl-C stops)", flush=True)
@@ -1407,7 +1517,9 @@ def refresh_docs() -> None:
 
 
 def cmd_locks(a: argparse.Namespace) -> int:
-    data = {t: [h.__dict__ | {"alive": h.alive()} for h in hs] for t, hs in locks.holders().items() if hs}
+    data: dict[str, list[dict[str, Any]]] = {
+        t: [h.__dict__ | {"alive": h.alive()} for h in hs] for t, hs in locks.holders().items() if hs
+    }
     zone = configured_time_zone()
     table = [["TARGET", "MODE", "TOKEN", "RUN", "TASK", "USER", "SINCE", "ALIVE"]] + [
         [
@@ -1557,6 +1669,11 @@ def parser() -> argparse.ArgumentParser:
     n.add_argument("--lock-reason")
     n.add_argument("--cred", action="append", metavar="ENV=dotted.key")
     n.add_argument("--uses", action="append", metavar="GENERAL_ID")
+    n.add_argument(
+        "--script",
+        metavar="GENERAL_ID",
+        help="a task with no code of its own: it runs this general script with the arguments given after --",
+    )
     n.add_argument("--rollback")
     n.add_argument("--link", action="append")
     n.add_argument("--thread", help="the thread (story) this task belongs to; else inferred from session and links")
@@ -1703,7 +1820,9 @@ def parser() -> argparse.ArgumentParser:
 
     rs = sub.add_parser("runs", help="list runs, oldest first")
     rs.add_argument("task", nargs="?")
-    rs.add_argument("--status", choices=["running", "ok", "partial", "failed", "aborted", "interrupted", "blocked"])
+    rs.add_argument(
+        "--status", choices=["running", "ok", "partial", "failed", "timed_out", "aborted", "interrupted", "blocked"]
+    )
     rs.add_argument("--area")
     rs.add_argument("--since", help="date, ISO time, HH:MM (today, display zone) or 2h/30m/1d")
     rs.add_argument("--limit", type=int, default=50)
@@ -1789,6 +1908,11 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--agent", default="", help="the agent from retinue.json whose tool names to read")
     ap.set_defaults(fn=cmd_approve_server)
 
+    mc = sub.add_parser(
+        "mcp", help="a stdio MCP server for agents: one tool per command an agent may use, none that runs or decides"
+    )
+    mc.set_defaults(fn=cmd_mcp)
+
     wt = sub.add_parser("wait", help="wait for the next finished run of a task, then print it (for agents)")
     wt.add_argument("task")
     wt.add_argument(
@@ -1844,14 +1968,19 @@ def parser() -> argparse.ArgumentParser:
 
     rp = sub.add_parser(
         "repo",
-        help="change a code/config repo as a GitHub PR: list, checkout <repo>, overlap <copy>, pr <copy>, prune",
+        help="change a code/config repo as a GitHub PR: list, checkout <repo>, sync <copy>, overlap <copy>, "
+        "pr <copy>, prune",
     )
-    rp.add_argument("action", choices=["list", "clone", "checkout", "overlap", "pr", "prune"])
-    rp.add_argument("target", nargs="?", help="repo name (clone, checkout) or copy path (overlap, pr)")
+    rp.add_argument("action", choices=["list", "clone", "checkout", "sync", "overlap", "pr", "prune"])
+    rp.add_argument("target", nargs="?", help="repo name (clone, checkout) or copy path (sync, overlap, pr)")
     rp.add_argument("--title", help="PR title (first line) and commit message")
     rp.add_argument("--body-file", help="PR description, markdown")
     rp.add_argument("--branch", help="branch name (default: <branch_prefix><title words>)")
+    rp.add_argument(
+        "--leave-out", action="append", metavar="PATH", help="pr: a new file .gitignore hides that stays out on purpose"
+    )
     rp.add_argument("--base", help="checkout: branch to copy and open the PR against (default: the repo's base)")
+    rp.add_argument("--reuse", action="store_true", help="checkout: go on in this session's newest copy, not a new one")
     rp.add_argument("--days", type=float, help="prune: idle days before a chat copy goes (default: the retention)")
     rp.add_argument("--dry", action="store_true", help="prune: list what would go, remove nothing")
     rp.add_argument("--json", action="store_true")

@@ -42,7 +42,9 @@ Then read {home}/AGENTS.md and follow it exactly. The `opsquire` command is on y
 {split}
 Turn the request into runnable opsquire task(s):
 1. Search first: `opsquire find <keywords>` (and `opsquire show <id>` on candidates). Reuse a fitting task; if a general
-   script fits, create a thin task that calls it with this run's arguments. Archived tasks are reference only.
+   script fits and the task would only pass it arguments, create a task with no code of its own
+   (`opsquire new ... --script <general-id> -- <arguments>`); write a main.py that calls it only when the task needs
+   logic of its own. Archived tasks are reference only.
 2. If the request needs several tasks in order (for example check, change, verify), reuse or create each task, then
    create a plan with `opsquire new <area> <name> --plan --step <task-id> --step <task-id> ...` (mark verify steps with
    "verify": true and a rollback task with "on_failure" in its meta.json steps) and hand over the plan's command only.
@@ -161,6 +163,7 @@ class AskResult:
     interrupted: bool = False
     rounds: list[dict[str, Any]] = field(default_factory=list)
     task_ids: list[str] = field(default_factory=list)
+    handed: list[str] = field(default_factory=list)
     waiting: str | None = None
     recommend: str = ""
     split: list[str] = field(default_factory=list)
@@ -170,6 +173,7 @@ class AskResult:
     resets_at: str | None = None
     check_boundary: bool = False
     boundary: str = ""
+    shell: dict[str, str] = field(default_factory=dict)
 
 
 def reset_time(clock: str, zone: str, at: dt.datetime) -> dt.datetime | None:
@@ -392,7 +396,9 @@ def result_text(block: dict[str, Any]) -> str:
 
 def parse_claude_stream(stream: IO[str], progress: Callable[[str], None], res: AskResult) -> None:
     """With `check_boundary`, the agent's first tool must be the boundary check, and its result (Claude Code's, not
-    the agent's words) must say the boundary is kept; otherwise `boundary` says why and parsing stops at once."""
+    the agent's words) must say the boundary is kept; otherwise `boundary` says why and parsing stops at once. The
+    shell tool and the input holding its command are the entry's `tools.shell`, else Claude Code's."""
+    tool, key = res.shell.get("tool", "Bash"), res.shell.get("input", "command")
     check_id = ""
     for line in _lines(stream):
         try:
@@ -405,10 +411,10 @@ def parse_claude_stream(stream: IO[str], progress: Callable[[str], None], res: A
             for block in ev.get("message", {}).get("content", []):
                 if block.get("type") == "tool_use":
                     inp = block.get("input", {})
-                    detail = inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
+                    detail = inp.get(key) or inp.get("command") or inp.get("file_path") or inp.get("pattern") or ""
                     progress(f"{block.get('name')}: {str(detail)[:110]}")
                     if res.check_boundary and not check_id and not res.boundary:
-                        if block.get("name") != "Bash" or not boundary_call(str(inp.get("command") or "")):
+                        if block.get("name") != tool or not boundary_call(str(inp.get(key) or "")):
                             res.boundary = f"its first step was {block.get('name')} {str(detail)[:80]}"
                             return
                         check_id = str(block.get("id") or "")
@@ -422,7 +428,7 @@ def parse_claude_stream(stream: IO[str], progress: Callable[[str], None], res: A
                         res.boundary = "its sandbox does not keep the boundary:\n" + said.strip()
                         return
         if ev.get("type") == "result":
-            res.text = str(ev.get("result") or "")
+            res.text = str(ev.get("result") or ev.get("error") or "")
             res.session = ev.get("session_id") or res.session
             res.cost_usd = ev.get("total_cost_usd")
             res.usage = stream_usage(ev)
@@ -503,6 +509,69 @@ def parse_codex_json(stream: IO[str], progress: Callable[[str], None], res: AskR
         res.text = said or res.text
 
 
+def opencode_usage(raw: dict[str, Any]) -> dict[str, int]:
+    """The tokens an opencode `step_finish` reports, in opsquire's names (its reasoning tokens count as output)."""
+    given = raw.get("cache")
+    cache: dict[str, Any] = given if isinstance(given, dict) else {}
+    found = {"input": raw.get("input"), "cache_read": cache.get("read"), "cache_write": cache.get("write")}
+    found["output"] = sum(n for n in (raw.get("output"), raw.get("reasoning")) if isinstance(n, int))
+    return {k: v for k, v in found.items() if isinstance(v, int) and v}
+
+
+def parse_opencode_json(stream: IO[str], progress: Callable[[str], None], res: AskResult) -> None:
+    """`opencode run --format json`: the first event's `sessionID` is the session, the last text part the answer,
+    and `step_finish` tokens and cost add up. opencode reports a tool only once it ran, so with `check_boundary`
+    the first tool must be the boundary check, whose output (opencode's, not the agent's words) must say the
+    boundary is kept; otherwise `boundary` says why and parsing stops at once."""
+    text_id, calls, usage = "", 0, dict[str, int]()
+    for line in _lines(stream):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind, raw = ev.get("type"), ev.get("part")
+        part: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        if not res.session and ev.get("sessionID"):
+            res.session = str(ev["sessionID"])
+        if kind == "tool_use":
+            given = part.get("state")
+            state: dict[str, Any] = given if isinstance(given, dict) else {}
+            given = state.get("input")
+            inp: dict[str, Any] = given if isinstance(given, dict) else {}
+            command = str(inp.get("command") or "")
+            detail = command or str(inp.get("filePath") or inp.get("pattern") or "")
+            calls += 1
+            progress(f"{part.get('tool')}: {detail[:110]}")
+            if res.check_boundary and not res.boundary:
+                if not boundary_call(command):
+                    res.boundary = f"its first step was {part.get('tool')} {detail[:80]}"
+                    return
+                out = str(state.get("output") or "")
+                if "boundary kept:" not in out:
+                    said = out or str(state.get("error") or "")
+                    res.boundary = "its sandbox does not keep the boundary:\n" + said.strip()
+                    return
+                res.boundary = "kept"
+        elif kind == "text":
+            # opencode sends a part again with only the text it gained since
+            said = str(part.get("text") or "")
+            res.text = res.text + said if text_id and part.get("id") == text_id else said
+            text_id = str(part.get("id") or "")
+        elif kind == "step_finish":
+            tokens = part.get("tokens")
+            for name, n in opencode_usage(tokens if isinstance(tokens, dict) else {}).items():
+                usage[name] = usage.get(name, 0) + n
+            if isinstance(part.get("cost"), (int, float)):
+                res.cost_usd = (res.cost_usd or 0) + part["cost"]
+        elif kind == "error":
+            err = ev.get("error")
+            res.text = str(err.get("message") if isinstance(err, dict) else "") or res.text
+            res.exit_code = 1
+    res.usage = {**usage, **({"calls": calls} if calls else {})}
+
+
 def parse_text(stream: IO[str], progress: Callable[[str], None], res: AskResult) -> None:
     for line in _lines(stream):
         res.text += line
@@ -511,6 +580,7 @@ def parse_text(stream: IO[str], progress: Callable[[str], None], res: AskResult)
 PARSERS: dict[str, Callable[[IO[str], Callable[[str], None], AskResult], None]] = {
     "claude-stream-json": parse_claude_stream,
     "codex-json": parse_codex_json,
+    "opencode-json": parse_opencode_json,
     "text": parse_text,
 }
 
@@ -634,13 +704,19 @@ class Conversation:
         argv += approve.argv(self.agent.get("tools") or {}, self.name)
         resuming = f" (resuming {self.session})" if self.session else ""
         say(f"opsquire ask via {self.name}{' ' + self.label if self.label else ''}{resuming} ...")
-        res = AskResult(check_boundary=self.boundary_check and not self.checked and parser is not parse_text)
+        res = AskResult(
+            check_boundary=self.boundary_check and not self.checked and parser is not parse_text,
+            shell=(self.agent.get("tools") or {}).get("shell") or {},
+        )
         try:
             proc = subprocess.Popen(
                 argv, cwd=self.home, env=self.env, stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL
             )
         except FileNotFoundError:
-            raise OpsquireError(f"agent command not found: {argv[0]}") from None
+            raise OpsquireError(
+                f"agent command not found: {argv[0]} (agent {self.name!r} in retinue.json). "
+                "Install it and put it on PATH, or choose another agent with --agent <name>"
+            ) from None
         with Agents.lock:
             Agents.procs.add(proc)
         assert proc.stdout
@@ -907,7 +983,7 @@ def ask(
     )
     if status == "ok":
         repos.drop(copies)
-        handover.record_run_lines(res.actions, prompt, f"ask {res.ask_id}")
+        res.handed = handover.record_run_lines(res.actions, prompt, f"ask {res.ask_id}")
     spent = {"cost_usd": res.cost_usd, "billing": billing(agent), "model": conv.model, "agent": name}
     spent |= {"usage": res.usage} if res.usage else {}
     if not stopped:

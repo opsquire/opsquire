@@ -24,7 +24,7 @@ command.
 | Nothing half-written reaches you | A task waits on you only once its agent hands it over; an edit after that takes it back. Every run first lists the files it executes, each linked to its exact copy, with what changed since the last run. |
 | Who approved what | A hash-chained ledger of every run and decision, with Merkle checkpoints. `opsquire audit` proves nothing changed, and a checkpoint command in Settings sends each checkpoint off the machine. |
 | Less ceremony where it is safe | Tiers by target (`local`, `dev`, `staging`, `prod`). Batch-start every read and dry run in one click. Optionally let the console auto-run chosen modes outside prod, under rules only you can seal. |
-| Reuse instead of rewriting | `opsquire find` ranks shared scripts and past tasks. Tasks call shared scripts instead of copying them. |
+| Reuse instead of rewriting | `opsquire find` ranks shared scripts and past tasks. Tasks run or call shared scripts instead of copying them. |
 | Two runs never collide | Locks per target (host or a part of one) that only changes hold exclusively, a line that blocked runs wait in, fencing tokens and plans that lock all their targets up front. |
 | Clean interrupts | Ctrl-C at any point leaves an `interrupted` record and releases locks. Nothing else is left behind. |
 

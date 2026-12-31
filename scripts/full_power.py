@@ -172,6 +172,22 @@ def read_task() -> Path:
     return read
 
 
+def code_free_task() -> None:
+    general = new("web1", "report", "report what a host runs", "--general")
+    script(general, "import sys\n\nimport opsquire_helpers as sq\n\nsq.result(' '.join(sys.argv[1:]))\n")
+    (general / "meta.json").write_text(json.dumps(meta(general) | {"runnable": True}, indent=2) + "\n")
+    how = ("--script", general.name, "--target", "web1", "--", "--host", "web1")
+    task = new("web1", "report-web1", "what web1 runs", *how)
+    check("a code-free task is its meta.json alone", [p.name for p in task.iterdir()] == ["meta.json"])
+    code, out, _ = cli("run", task.name, "--", "--brief")
+    said = runs(task.name)[-1]["results"]
+    check(
+        "it runs the general script with its own arguments, then the run's",
+        (code, said) == (0, ["--host web1 --brief"]),
+        out,
+    )
+
+
 STAGED_PLAN = '''def plan_for(state: dict[str, Any]) -> list[str]:
     """The changes a target needs, decided from its state alone (test_main.py covers it); empty when it is right."""
     return [] if state["target"] == "web2" else [f"{STAGE} config v2"]'''
@@ -374,6 +390,7 @@ def main() -> int:
     stages: list[Callable[[], None]] = [
         home_from_nothing,
         lambda: read.append(read_task()),
+        code_free_task,
         staged_task,
         handover_and_plan,
         decisions,
