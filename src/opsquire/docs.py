@@ -127,6 +127,10 @@ def api_page(task: Task, u: dict[str, Any]) -> str:
     targets = ", ".join(meta.get("targets") or [])
     lines.append(f"- kind: {task.kind}; changes prod: {meta.get('changes_prod')}; targets: {targets}")
     lines.append(f"- lint: {task_status(task, [])}")
+    if meta.get("runnable") is True:
+        lines.append(
+            f"- a task can run it with no code: `opsquire new <area> <name> --script {task.id} -- <arguments>`"
+        )
     lines.append(f"- used by: {', '.join(u['users']) or ('nothing active' if u['past'] else 'nothing yet')}")
     if u["past"]:
         lines.append(f"- used by offboarded tasks: {', '.join(u['past'])}")
@@ -157,6 +161,9 @@ def brief(text: object, limit: int = BRIEF_CHARS) -> str:
     return first[:limit].rsplit(" ", 1)[0].rstrip(",;:") + " ..."
 
 
+RUNS_AS_TASK = "; a task can run it with no code: --script"
+
+
 def catalog(tasks: list[Task], gone: list[Task], usages: dict[str, dict[str, Any]]) -> str:
     """Every general script in full; of the tasks, those created in the last CATALOG_DAYS days and every one not
     settled yet, each in brief. `opsquire find` covers the rest, so the catalog stays short enough for an agent to
@@ -169,7 +176,8 @@ def catalog(tasks: list[Task], gone: list[Task], usages: dict[str, dict[str, Any
         tests = sum(len(guarantees(p)) for p in t.folder.glob("test_*.py"))
         rows.append(
             f"- **{t.id}**: {t.raw.get('purpose', '')} "
-            f"({task_status(t, [])}; tests: {tests}; {users_text(u)}; {stats_text(u, final_mode(t))}) "
+            f"({task_status(t, [])}; tests: {tests}; {users_text(u)}; {stats_text(u, final_mode(t))}"
+            f"{RUNS_AS_TASK if t.raw.get('runnable') is True else ''}) "
             f"-> docs/{t.id}.md"
         )
     if not general:

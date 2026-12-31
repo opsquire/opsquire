@@ -103,7 +103,7 @@ function taskSpan(t) {
     const r = run(id); if (!r) continue;
     const a = parseTime(r.started), b = parseTime(r.ended) || a;
     if (a === null) continue;
-    runs.push({ at: a, mode: r.mode, failed: ['failed', 'blocked', 'partial'].includes(r.status), title: `${KIND_WORD[r.mode] || r.mode} ${r.status || '?'} ${stamp(r.started)}` });
+    runs.push({ at: a, mode: r.mode, failed: ['failed', 'timed_out', 'blocked', 'partial'].includes(r.status), title: `${KIND_WORD[r.mode] || r.mode} ${r.status || '?'} ${stamp(r.started)}` });
     if (b > t1) t1 = b;
   }
   if (t.outcome && parseTime(t.outcome.closed) > t1) t1 = parseTime(t.outcome.closed);

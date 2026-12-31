@@ -1,5 +1,5 @@
 /* The page's state: one object every module reads and changes, and lookups into the home it holds. */
-export const S = { link: [], linkPurpose: '', version: null, shownPrompts: new Set(), marking: new Set(), data: null, view: 'inbox', q: '', open: new Set(), hash: null, scrollTo: null, pane: null, closeForm: null, abandon: null, error: null, confirm: null, confirmTimer: null, map: { hours: 24, end: null }, hist: { mode: 'list', machine: '', script: '', sort: 'recent' },
+export const S = { link: [], linkPurpose: '', version: null, shownPrompts: new Set(), marking: new Set(), data: null, view: 'inbox', q: '', open: new Set(), hash: null, scrollTo: null, pane: null, closeForm: null, reopen: null, abandon: null, error: null, confirm: null, confirmTimer: null, map: { hours: 24, end: null }, hist: { mode: 'list', machine: '', script: '', sort: 'recent' },
   dev: false, details: new Set(), judging: new Map(), judgeText: new Map(), decideAll: null, code: new Map(), liveOpen: new Set() };
 export const task = id => (S.data && S.data.tasks && S.data.tasks[id]) || null;
 export const run = id => (S.data && S.data.runs && S.data.runs[id]) || null;

@@ -101,8 +101,27 @@ function runModes(t) {
   if (t.verify) modes.push('verify');
   return modes;
 }
+/* a run refuses a task that was abandoned or replaced by a newer one */
+export const retired = t => !!(t.superseded_by || t.abandoned_reason);
+/* so its one action is to open it again, with the reason */
+function reopenAction(id) {
+  const f = S.reopen && S.reopen.task === id ? S.reopen : null;
+  if (!f) return [btn('Reopen...', () => { S.reopen = { task: id, note: '', busy: false }; render(); const n = document.getElementById('reopennote'); if (n) n.focus(); }, 'sm',
+    { title: 'a run refuses this task as it is. Open it again with a reason, and it can be handed over and run.' })];
+  const cancel = () => { S.reopen = null; render(); };
+  const go = async () => {
+    if (!f.note.trim()) { toast('say why it is open again'); return; }
+    f.busy = true; render();
+    try { await post('/api/reopen', { task: id, note: f.note }); toast(`reopened: ${shortName(id)}`); S.reopen = null; refresh(); }
+    catch (e) { f.busy = false; toast(`reopen failed: ${e.message}`); render(); }
+  };
+  return [el('input', { id: 'reopennote', style: 'flex:1;min-width:12em', placeholder: 'Why it is open again (kept in the record)', value: f.note, oninput: e => { f.note = e.target.value; },
+    onkeydown: e => { if (e.key === 'Enter') go(); else if (e.key === 'Escape') cancel(); } }),
+    btn(f.busy ? 'reopening...' : 'Reopen', go, 'sm', { disabled: f.busy }), btn('Cancel', cancel, 'sm')];
+}
 export function runActions(t) {
   const modes = runModes(t); if (!modes.length) return [];
+  if (retired(t)) return reopenAction(t.id);
   if (activeJobFor(t.id)) return [runButton(t.id, modes[0])];
   const it = inboxItem(t.id), next = it && modes.includes(it.next) ? it.next : null;
   const ranIn = m => (t.runs || []).some(id => run(id) && run(id).mode === m);

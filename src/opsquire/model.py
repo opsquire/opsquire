@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -321,6 +321,22 @@ def pin_home() -> Path:
     return home
 
 
+@contextlib.contextmanager
+def home_at(folder: Path) -> Iterator[Path]:
+    """Work in another folder laid out as a home, with the records where they were: what a parallel piece's worktree
+    gets from its environment, for as long as the block runs. Yields that home."""
+    before = {name: os.environ.get(name) for name in ("OPSQUIRE_HOME", "OPSQUIRE_VAR")}
+    os.environ |= {"OPSQUIRE_VAR": str(var_dir()), "OPSQUIRE_HOME": str(folder)}
+    try:
+        yield home_dir()
+    finally:
+        for name, value in before.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def main_home() -> Path:
     """The operator's home even inside a parallel piece's worktree (whose OPSQUIRE_VAR points back at it)."""
     env = os.environ.get("OPSQUIRE_VAR")
@@ -495,6 +511,12 @@ def attach_zone(naive: dt.datetime, zone: str) -> dt.datetime:
     return naive.replace(tzinfo=ZoneInfo(zone))
 
 
+def clip(text: str, width: int) -> str:
+    """Text on one line, cut to `width` with "..." when longer."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= width else flat[: width - 3].rstrip() + "..."
+
+
 def read_json(path: Path) -> Any:
     with path.open() as f:
         return json.load(f)
@@ -514,6 +536,10 @@ def write_text(path: Path, text: str) -> None:
 
 def write_json(path: Path, data: Any) -> None:
     write_text(path, json.dumps(data, indent=2) + "\n")
+
+
+LIMITS = ("timeout_s", "max_output_mb")
+OMIT_UNSET = (*LIMITS, "script", "args", "runnable")
 
 
 @dataclass
@@ -543,6 +569,11 @@ class Meta:
     verify: str | None = None
     stages: list[str] | None = None
     holds: list[str] | None = None
+    timeout_s: float | None = None
+    max_output_mb: float | None = None
+    script: str | None = None
+    args: list[str] | None = None
+    runnable: bool | None = None
 
     def command(self, entry: Path) -> list[str]:
         if self.interpreter and entry.suffix == ".py":
@@ -555,8 +586,12 @@ class Meta:
             return ["read"]
         return ["dry", "apply", "verify"] if self.verify else ["dry", "apply"]
 
+    @property
+    def limits(self) -> dict[str, float]:
+        return {k: v for k in LIMITS if (v := getattr(self, k)) is not None}
+
     def to_json(self) -> dict[str, Any]:
-        return {"schema": SCHEMA, **self.__dict__}
+        return {"schema": SCHEMA, **{k: v for k, v in self.__dict__.items() if k not in OMIT_UNSET or v is not None}}
 
 
 STAGE_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
@@ -631,7 +666,15 @@ def validate_meta(raw: Any, folder: Path) -> tuple[Meta | None, list[str]]:
         verify=raw.get("verify"),
         stages=raw.get("stages"),
         holds=raw.get("holds"),
+        timeout_s=raw.get("timeout_s"),
+        max_output_mb=raw.get("max_output_mb"),
+        script=raw.get("script"),
+        args=raw.get("args"),
+        runnable=raw.get("runnable"),
     )
+    for key, value in meta.limits.items():
+        if isinstance(value, bool) or not isinstance(value, int | float) or not 0 < value < float("inf"):
+            errors.append(f"{key} must be a positive number")
     if meta.stages is not None:
         names = meta.stages
         good = isinstance(names, list) and all(isinstance(n, str) and STAGE_RE.match(n) for n in names)
@@ -643,12 +686,16 @@ def validate_meta(raw: Any, folder: Path) -> tuple[Meta | None, list[str]]:
         check = folder / str(meta.verify)
         if not isinstance(meta.verify, str) or not meta.changes_prod:
             errors.append("verify names the check script of a changing task")
-        elif not check.is_file() or check.suffix not in INTERPRETERS:
+        elif meta.script is None and (not check.is_file() or check.suffix not in INTERPRETERS):
             errors.append(f"verify {meta.verify!r} not found or not .py/.sh")
     if meta.holds is not None and not (
         meta.kind == "general" and isinstance(meta.holds, list) and all(isinstance(h, str) and h for h in meta.holds)
     ):
         errors.append("holds lists the copies a general script replaces, as `opsquire tend` names them")
+    if meta.runnable is not None and not (meta.kind == "general" and isinstance(meta.runnable, bool)):
+        errors.append(
+            "runnable marks a general script whose entry does its work when run with arguments: true, or left out"
+        )
     if meta.thread is not None and not (isinstance(meta.thread, str) and THREAD_RE.match(meta.thread)):
         errors.append("thread must be a lowercase kebab-case name of at most 40 characters")
     if meta.outcome is not None:
@@ -662,7 +709,7 @@ def validate_meta(raw: Any, folder: Path) -> tuple[Meta | None, list[str]]:
         errors.append("archived must be an object with a non-empty note and a history list")
     if meta.interpreter is not None:
         interp = Path(str(meta.interpreter)).expanduser()
-        if not isinstance(meta.interpreter, str) or not meta.entry.endswith(".py"):
+        if not isinstance(meta.interpreter, str) or not (meta.entry.endswith(".py") or meta.script):
             errors.append("interpreter is a path string and only applies to main.py tasks")
         elif not (interp.is_file() and os.access(interp, os.X_OK)):
             errors.append(f"interpreter {meta.interpreter!r} is not an executable file")
@@ -689,7 +736,9 @@ def validate_meta(raw: Any, folder: Path) -> tuple[Meta | None, list[str]]:
         errors += validate_plan(meta)
     else:
         entry = folder / meta.entry
-        if not entry.is_file():
+        if meta.script is not None or meta.args is not None:
+            errors += validate_script(meta)
+        elif not entry.is_file():
             errors.append(f"entry {meta.entry!r} not found")
         elif entry.suffix not in INTERPRETERS:
             errors.append(f"entry must end in one of {sorted(INTERPRETERS)}")
@@ -762,6 +811,22 @@ def validate_outcome(outcome: Any) -> list[str]:
     return errors
 
 
+def validate_script(meta: Meta) -> list[str]:
+    """Errors in the shape of a code-free task: `script` names the general script it runs in place of an entry of
+    its own, `args` the fixed arguments that script gets. Whether that script can be run this way is lint's to say
+    (lint.script_errors): it depends on the script's own files."""
+    if meta.kind != "task" or not isinstance(meta.script, str):
+        return ["script names the general script a task runs in place of an entry script, args its fixed arguments"]
+    errors: list[str] = []
+    if meta.entry:
+        errors.append(f'a task that runs general/{meta.script} has no entry script; set entry to ""')
+    if meta.args is not None and not (isinstance(meta.args, list) and all(isinstance(x, str) for x in meta.args)):
+        errors.append(f"args must be a list of strings: the fixed arguments general/{meta.script} gets")
+    if meta.script not in meta.uses:
+        errors.append(f"script {meta.script!r} is not in uses: add it there, so a run brings it")
+    return errors
+
+
 STEP_KEYS = {"task": str, "args": list, "on_failure": str, "verify": bool}
 
 
@@ -769,8 +834,12 @@ def validate_plan(meta: Meta) -> list[str]:
     errors: list[str] = []
     if meta.entry:
         errors.append('a plan has no entry script; set entry to ""')
-    if meta.credentials or meta.uses or meta.interpreter:
-        errors.append("credentials, uses and interpreter belong on the step tasks, not the plan")
+    if meta.credentials or meta.uses or meta.interpreter or meta.limits:
+        errors.append(
+            "credentials, uses, interpreter, timeout_s and max_output_mb belong on the step tasks, not the plan"
+        )
+    if meta.script is not None or meta.args is not None:
+        errors += validate_script(meta)
     if not isinstance(meta.steps, list) or not meta.steps:
         return errors + ["a plan needs a non-empty steps list"]
     targets: set[str] = set()
@@ -793,8 +862,17 @@ def validate_plan(meta: Meta) -> list[str]:
             sub = load_task(folder) if folder else None
             if sub is None or sub.meta is None:
                 errors.append(f"step {i}: {field_name} {ref!r} is not a valid task (use the full task id)")
-            elif sub.meta.kind != "task" or sub.meta.archived or sub.meta.superseded_by or sub.meta.abandoned_reason:
-                errors.append(f"step {i}: {ref!r} must be a live task, not a {sub.meta.kind} or retired task")
+            elif sub.meta.kind != "task":
+                errors.append(f"step {i}: {ref!r} must be a live task, not a {sub.meta.kind}")
+            elif sub.meta.archived:
+                errors.append(f"step {i}: {ref!r} is archived (historical record, not runnable); name a live task")
+            elif sub.meta.superseded_by:
+                errors.append(f"step {i}: {ref!r} was superseded by {sub.meta.superseded_by}; name that task instead")
+            elif sub.meta.abandoned_reason:
+                errors.append(
+                    f"step {i}: {ref!r} was abandoned; reopen it "
+                    f'(`opsquire reopen {ref} --note "why"`) or name another task'
+                )
             elif field_name == "task":
                 targets |= set(sub.meta.targets)
                 changes |= sub.meta.changes_prod
@@ -947,6 +1025,37 @@ def content_for_hash(path: Path) -> bytes:
     if not isinstance(raw, dict):
         return data
     return json.dumps({k: v for k, v in raw.items() if k not in ANNOTATIONS}, sort_keys=True).encode()
+
+
+def script_of(meta: Meta, home: Path) -> Meta | None:
+    """The general script a code-free task runs, as the home at `home` holds it (a run's snapshot is laid out as
+    one); None for a task with an entry of its own, and when that script's meta.json is not valid."""
+    return load_task(home / "general" / meta.script).meta if meta.script else None
+
+
+def run_credentials(meta: Meta, home: Path) -> dict[str, str]:
+    """What a run of the task gets from the credentials file: what its meta.json declares and, for a code-free
+    task, what its general script declares."""
+    script = script_of(meta, home)
+    return {**(script.credentials if script else {}), **meta.credentials}
+
+
+def runnable_script(script_id: str) -> Meta:
+    """The general script a code-free task may name: one whose meta.json marks it `runnable`. A library does
+    nothing when run as a script, and would end ok having changed nothing. Any other is refused with the fix."""
+    script = load_task(home_dir() / "general" / script_id).meta
+    if script is None:
+        raise OpsquireError(
+            f"general/{script_id} is not a general script with a valid meta.json: `opsquire find <words>` lists the "
+            f"general scripts, `opsquire lint {script_id}` says what is wrong with one"
+        )
+    if not script.runnable:
+        raise OpsquireError(
+            f"general/{script_id} is not marked to be run with arguments. If its {script.entry} does its work when "
+            f'run as `{script.entry} <arguments>`, set "runnable": true in general/{script_id}/meta.json; if it is a '
+            "library (functions loaded with sq.use), write a main.py that calls it instead"
+        )
+    return script
 
 
 GENERAL_REF = re.compile(r"[a-z0-9][a-z0-9-]*_[a-z0-9][a-z0-9-]*")

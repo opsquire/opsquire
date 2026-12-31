@@ -444,12 +444,12 @@ def observe() -> list[dict[str, Any]]:
                 if raw is None:
                     continue
                 task = seen.setdefault(task_id, {"stat": None, "fields": {}})
-                for field in FIELDS:
-                    digest = value_digest(raw.get(field))
-                    if task["fields"].get(field, value_digest(None)) != digest:
-                        value = {"task": task_id, "field": field, "value": raw.get(field)}
-                        items.append(("observed", value | {"by": decided_by(raw, field)}))
-                        task["fields"][field] = digest
+                for key in FIELDS:
+                    digest = value_digest(raw.get(key))
+                    if task["fields"].get(key, value_digest(None)) != digest:
+                        value = {"task": task_id, "field": key, "value": raw.get(key)}
+                        items.append(("observed", value | {"by": decided_by(raw, key)}))
+                        task["fields"][key] = digest
                 task["stat"] = stamps[task_id]
             written = write_entries(folder, items) if items else []
             if items and not written:

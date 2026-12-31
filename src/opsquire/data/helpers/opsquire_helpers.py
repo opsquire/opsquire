@@ -26,32 +26,39 @@ TARGETS = os.environ.get("OPSQUIRE_TARGETS", "").split()
 HOSTS = list(dict.fromkeys(t.split("/", 1)[0] for t in TARGETS))
 
 
-def emit(event: str, msg: str = "", **data: Any) -> None:
-    sys.stdout.write("@@OPSQUIRE " + json.dumps({"event": event, "msg": msg, **data}) + "\n")
+def _beside(data: dict[str, Any], *own: str) -> dict[str, Any]:
+    return {(f"{k}_" if k in own else k): v for k, v in data.items()}
+
+
+def emit(event: str, msg: str = "", /, **data: Any) -> None:
+    """One event line. The fields may come from any dict (`sq.data("facts", **row)`): one named like the event's own
+    `event`, `msg` or `level` is kept beside it as `event_`, `msg_` or `level_`."""
+    line = {"event": event, "msg": msg, **_beside(data, "event", "msg", "level")}
+    sys.stdout.write("@@OPSQUIRE " + json.dumps(line) + "\n")
     sys.stdout.flush()
 
 
-def step(msg: str, **data: Any) -> None:
+def step(msg: str, /, **data: Any) -> None:
     emit("step", msg, **data)
 
 
-def target(name: str, status: str, msg: str = "", **data: Any) -> None:
-    emit("target", msg, target=name, status=status, **data)
+def target(name: str, status: str, msg: str = "", /, **data: Any) -> None:
+    emit("target", msg, **_beside(data, "target", "status"), target=name, status=status)
 
 
-def result(msg: str, **data: Any) -> None:
+def result(msg: str, /, **data: Any) -> None:
     emit("result", msg, **data)
 
 
-def warn(msg: str, **data: Any) -> None:
+def warn(msg: str, /, **data: Any) -> None:
     emit("warn", msg, **data)
 
 
-def error(msg: str, **data: Any) -> None:
+def error(msg: str, /, **data: Any) -> None:
     emit("error", msg, **data)
 
 
-def data(msg: str, **values: Any) -> None:
+def data(msg: str, /, **values: Any) -> None:
     emit("data", msg, **values)
 
 
@@ -120,29 +127,34 @@ def _seconds(text: str) -> float:
     return float(m.group(1)) * AGE_UNITS[m.group(2)]
 
 
+_USING = threading.RLock()
+
+
 def use(general: str, module: str = "main") -> ModuleType:
     """A general script's `module` (its main.py by default) as a module, loaded once per process, with the general's
     folder first on sys.path so its own sibling imports work. The task lists the general in `uses`, as for any general
-    script it calls; one it does not list is not in the run."""
+    script it calls; one it does not list is not in the run. Threads may call it at once: each gets the module once
+    it has loaded, never a half-loaded one."""
     folder = Path(os.environ.get("OPSQUIRE_GENERAL", "")) / general
     path = folder / f"{module}.py"
     if "OPSQUIRE_GENERAL" not in os.environ or not path.is_file():
         raise ImportError(f"{general}/{module}.py is not in this run: list {general} in the task's uses")
     name = "opsquire_general_" + re.sub(r"\W", "_", f"{general}_{module}")
-    if name in sys.modules:
-        return sys.modules[name]
-    if str(folder) not in sys.path:
-        sys.path.insert(0, str(folder))
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    loaded = importlib.util.module_from_spec(spec)
-    sys.modules[name] = loaded
-    try:
-        spec.loader.exec_module(loaded)
-    except BaseException:
-        del sys.modules[name]
-        raise
-    return loaded
+    with _USING:
+        if name in sys.modules:
+            return sys.modules[name]
+        if str(folder) not in sys.path:
+            sys.path.insert(0, str(folder))
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec and spec.loader
+        loaded = importlib.util.module_from_spec(spec)
+        sys.modules[name] = loaded
+        try:
+            spec.loader.exec_module(loaded)
+        except BaseException:
+            del sys.modules[name]
+            raise
+        return loaded
 
 
 _LOADER = """import linecache as _lc, sys as _sys, types as _types

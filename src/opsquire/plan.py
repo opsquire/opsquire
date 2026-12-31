@@ -20,6 +20,7 @@ from .model import (
     OpsquireError,
     RunClock,
     Task,
+    clip,
     compact,
     home_dir,
     host_name,
@@ -28,6 +29,7 @@ from .model import (
     now,
     pid_namespace,
     resolve_task,
+    run_credentials,
     run_origin,
     runs_dir,
     task_folder,
@@ -35,7 +37,7 @@ from .model import (
     write_json,
 )
 from .query import runs_for
-from .runner import EXIT_CODES, Run, style, tty_prompt
+from .runner import EXIT_CODES, Run, refuse_retired, style, tty_prompt
 
 
 def plan_meta(
@@ -53,8 +55,20 @@ def plan_meta(
     metas = []
     for step in steps:
         task = resolve_task(str(step["task"]))
-        if task.meta is None or task.kind != "task":
-            raise OpsquireError(f"step {task.id} is not a valid task")
+        if task.kind == "general":
+            raise OpsquireError(
+                f"nothing created: step {task.id} is a general script; a plan's steps are tasks, so name a task that "
+                "uses it"
+            )
+        if task.kind == "plan":
+            raise OpsquireError(
+                f"nothing created: step {task.id} is a plan, and plans do not nest; name its steps instead"
+            )
+        if task.meta is None:
+            raise OpsquireError(
+                f"nothing created: step {task.id} has invalid meta.json: {'; '.join(task.errors)}; fix it, then create "
+                "the plan again"
+            )
         metas.append(task.meta)
     changes = any(m.changes_prod for m in metas)
     return Meta(
@@ -85,6 +99,14 @@ STOPPING = {
     "interrupted": "interrupted",
     "blocked": "blocked",
 }
+
+
+CAUSE_CHARS = 200
+
+
+def with_cause(text: str, cause: object) -> str:
+    """`text`, then the cause when the run that failed gave one, on one line and cut to CAUSE_CHARS."""
+    return f"{text}: {clip(str(cause), CAUSE_CHARS)}" if cause else text
 
 
 def lock_mode(metas: list[Meta]) -> str:
@@ -334,7 +356,8 @@ class PlanRun:
         for i, task in enumerate(tasks):
             if i in self.resumed:
                 continue
-            _, missing = secrets.resolve(meta_of(i).credentials)
+            kept = (self.prerun or {}).get("steps", {}).get(i)
+            _, missing = secrets.resolve(run_credentials(meta_of(i), Path(kept["root"]) if kept else home_dir()))
             if missing:
                 return self.finish("blocked", f"step {task.id}: missing credential keys: {', '.join(missing)}")
 
@@ -430,9 +453,21 @@ class PlanRun:
                 )
                 self.event("step_done", f"step {i + 1}: {task.id} finished in run {done.get('plan_run')}")
                 continue
-            status = self.run_step(i + 1, spec, task, meta_of(i), (self.prerun or {}).get("steps", {}).get(i))
+            kept = (
+                None if self.apply or self.verify or self.from_start else schedule.reusable(self.plan, earlier, i, task)
+            )
+            if kept:
+                self.steps.append({**kept, "i": i + 1})
+                self.event("step_reused", f"step {i + 1}: {task.id} unchanged since pre-run {kept['reused_from']}")
+                status = str(kept["status"])
+            else:
+                status = self.run_step(i + 1, spec, task, meta_of(i), (self.prerun or {}).get("steps", {}).get(i))
+            if status != "ok" and not (self.apply or self.verify) and schedule.prerun_ok(spec, status):
+                self.warnings.append(f"step {i + 1} ({task.id}) ended {status}: a verify step's dry run does not count")
+                continue
             if status != "ok":
-                reason = f"step {i + 1} ({task.id}) ended {status}"
+                why = self.steps[-1].get("last_error") or self.steps[-1].get("error")
+                reason = with_cause(f"step {i + 1} ({task.id}) ended {status}", why)
                 if self.apply and status in ("failed", "partial") and spec.get("on_failure"):
                     self.rollback(i + 1, spec["on_failure"])
                 return self.finish(STOPPING.get(status, "failed"), reason)
@@ -478,7 +513,10 @@ class PlanRun:
             )
             if not check or check.get("status") != "ok":
                 status = entry["status"] = "failed"
-                entry["last_error"] = f"applied ok, but its verify check ended {(check or {}).get('status', 'failed')}"
+                entry["last_error"] = with_cause(
+                    f"applied ok, but its verify check ended {(check or {}).get('status', 'failed')}",
+                    (check or {}).get("last_error"),
+                )
         self.write_record("running")
         self.event("step_end", f"step {i}: {task.id} {status}", "info" if status == "ok" else "error")
         return status
@@ -510,7 +548,8 @@ class PlanRun:
         except OpsquireError as e:
             if record:
                 self.steps.append({"i": i, "task": task.id, "args": args, "status": "failed", "error": str(e)})
-            return None
+                return None
+            return {"status": "failed", "last_error": str(e)}
         rec = run.record
         entry = {
             "i": i,
@@ -610,8 +649,7 @@ def run_plan(
 ) -> int:
     if plan.meta is None:
         raise OpsquireError(f"{plan.id} has invalid meta.json:\n  " + "\n  ".join(plan.errors))
-    if plan.meta.archived or plan.meta.superseded_by or plan.meta.abandoned_reason:
-        raise OpsquireError(f"{plan.id} is retired; see its meta.json")
+    refuse_retired(plan, plan.meta)
     if apply and not plan.meta.changes_prod:
         raise OpsquireError(f"{plan.id} only reads (no step changes prod); run it without --apply")
     return PlanRun(plan, plan.meta, apply, break_lock, skip_dry, verify, from_start, wait).execute()

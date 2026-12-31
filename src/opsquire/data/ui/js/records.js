@@ -3,7 +3,7 @@ import { dayKey, duration, parseTime } from './time.js';
 
 export const VIEWS = [['inbox', 'Inbox'], ['live', 'Live'], ['history', 'History'], ['library', 'Library'], ['settings', 'Settings']];
 const TONE = {
-  ok: 'good', done: 'good', failed: 'bad', blocked: 'bad', partial: 'warn', running: 'live', open: 'live',
+  ok: 'good', done: 'good', failed: 'bad', timed_out: 'bad', blocked: 'bad', partial: 'warn', running: 'live', open: 'live',
   ready: 'neutral', draft: 'grey', abandoned: 'grey', superseded: 'grey', archived: 'grey', skipped: 'grey',
   unchanged: 'grey', interrupted: 'grey', aborted: 'grey', waiting: 'warn', 'in line': 'warn', dead: 'grey',
   'lint-ok': 'good', 'lint-failing': 'bad', unchecked: 'grey',

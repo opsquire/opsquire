@@ -56,6 +56,25 @@
       "output": "codex-json",
       "limit_re": "hit your usage limit(?:.*?try again at (?P<at>\\d{1,2}(?::\\d{2})?\\s*[ap]m))?",
       "limit_tz": "local"
+    },
+    "amp": {
+      "enabled": false,
+      "reason": "Not yet run against a real Amp: turn it on in the home's retinue.json and check that a first ask passes its boundary check (docs/AGENT-COMPATIBILITY.md).",
+      "about": "Amp CLI in execute mode with its Claude Code-compatible stream JSON. Its permissions are Amp's own settings, so opsquire's tool approvals do not reach it.",
+      "argv": ["amp", "{resume*}", "-x", "{system}\n\n{prompt}", "--stream-json"],
+      "resume_argv": ["threads", "continue", "{session}"],
+      "billing": {"key_env": "AMP_API_KEY"},
+      "output": "claude-stream-json",
+      "tools": {"shell": {"tool": "Bash", "input": "cmd"}}
+    },
+    "opencode": {
+      "enabled": false,
+      "reason": "not yet run against a real opencode; turn on after a first ask",
+      "about": "opencode headless (opencode run --format json). Its sandbox is opencode's own permission rules; it reports a command only once it ran, so those rules must keep the boundary before the check does.",
+      "argv": ["opencode", "run", "--format", "json", "{system}\n\n{prompt}"],
+      "resume_argv": ["-s", "{session}"],
+      "model_argv": ["-m", "{model}"],
+      "output": "opencode-json"
     }
   }
 }

@@ -13,7 +13,8 @@ stay `opsquire ...`.
 2. Search before writing: `opsquire find <keywords>`. It lists general scripts to reuse (each with how to call it)
    and past tasks like it. Reuse a general script or a task; create a task with `opsquire new` only when nothing
    fits, and interview the operator first (one question at a time, each with a recommended answer) when something
-   new must be built.
+   new must be built. A task that would only pass arguments to a general script gets no code of its own:
+   `opsquire new <area> <name> --purpose "..." --script <general-id> -- <arguments>`.
 3. Independent pieces (none needs another's result, no shared general script) are built at the same time: open one
    piece per part with `opsquire piece open <name> --request "..." --json`, start one subagent per piece with the
    printed brief (it works under the piece's path and env and builds only its piece), then `opsquire piece land

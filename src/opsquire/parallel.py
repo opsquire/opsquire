@@ -429,7 +429,7 @@ def finish(fan: Fanout, res: AskResult, pieces: list[Piece], started: dt.datetim
         res.actions += [("RUN", cmd) for cmd in run_lines(plan)]
     status = "interrupted" if not ok else "waiting" if res.waiting else "ok" if res.exit_code == 0 else "failed"
     if status == "ok":
-        handover.record_run_lines(res.actions, fan.whole, f"ask {res.ask_id}")
+        res.handed = handover.record_run_lines(res.actions, fan.whole, f"ask {res.ask_id}")
     pieces_on = piece_model(fan.agent)
     spent = {
         "cost_usd": res.cost_usd,

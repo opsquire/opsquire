@@ -4,7 +4,7 @@ import { relTime, stamp } from './time.js';
 import { areaOf, KIND_WORD, linkLabel, safeHref, TICK, tickOf, tone, truncate } from './records.js';
 import { $, el } from './dom.js';
 
-const STATUS_MARK = { ok: '\u2713', done: '\u2713', failed: '\u2715', blocked: '\u2298', partial: '\u25D0', waiting: '\u23F8', running: '\u25CF', aborted: '\u21A9', interrupted: '\u23F9' };
+const STATUS_MARK = { ok: '\u2713', done: '\u2713', failed: '\u2715', timed_out: '\u2715', blocked: '\u2298', partial: '\u25D0', waiting: '\u23F8', running: '\u25CF', aborted: '\u21A9', interrupted: '\u23F9' };
 export function pill(status) { const m = STATUS_MARK[status]; return el('span', { class: `pill ${tone(status)}` }, m ? `${m} ${status}` : status || '?'); }
 export function when(iso) { return el('span', { class: 'muted', title: stamp(iso) }, relTime(iso)); }
 export function tag(text, cls) { return el('span', { class: `tag ${cls || ''}` }, text); }

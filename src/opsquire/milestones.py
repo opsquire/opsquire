@@ -7,6 +7,7 @@ this; posting itself stays outside opsquire."""
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import re
 from typing import Any
@@ -32,12 +33,13 @@ def since_arg(text: str | None, at: dt.datetime, zone: str = "UTC") -> str:
         delta = dt.timedelta(**{{"m": "minutes", "h": "hours", "d": "days"}[unit]: n})
         return iso(at - delta)
     m = CLOCK_RE.match(text)
-    if m:
+    if m and int(m.group(1)) <= 23 and int(m.group(2)) <= 59:
         return iso(wall_clock(at, int(m.group(1)), int(m.group(2)), "UTC" if text.endswith("Z") else zone))
     day = DATE_RE.match(text)
     if day:
         y, mo, d = (int(x) for x in day.groups())
-        return iso(wall_clock(dt.datetime(y, mo, d, 12, tzinfo=dt.UTC), 0, 0, zone))
+        with contextlib.suppress(ValueError):
+            return iso(wall_clock(dt.datetime(y, mo, d, 12, tzinfo=dt.UTC), 0, 0, zone))
     if re.match(r"^\d{4}-\d{2}-\d{2}T", text):
         return text
     raise OpsquireError(f"--since {text!r}: use a date, an ISO time, HH:MM (today, display zone) or 2h/30m/1d")

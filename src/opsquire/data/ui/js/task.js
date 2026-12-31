@@ -7,9 +7,9 @@ import {
 import { btn, copyText, el, toast } from './dom.js';
 import { chipsRow, modeTag, pill, prodMarker, tag, tick, when } from './widgets.js';
 import { api, post } from './api.js';
-import { focusKey, taskLink } from './nav.js';
+import { focusKey, scriptLink, taskLink } from './nav.js';
 import { render } from './render.js';
-import { jobLabel, openJob, runActions } from './jobs.js';
+import { jobLabel, openJob, retired, runActions } from './jobs.js';
 import { decideButton, judgeLine } from './judge.js';
 import { renderChips } from './history.js';
 import { openFile, openLog } from './pane.js';
@@ -40,10 +40,17 @@ export function fileButtons(t) {
   const b = [];
   if (t.has_design) b.push(btn(t.has_result ? 'design.md (has result)' : 'design.md', () => openFile(t, 'design.md'), 'sm'));
   if (t.entry) b.push(btn(t.entry, () => openFile(t, t.entry), 'sm'));
-  if (t.verify) b.push(btn(t.verify, () => openFile(t, t.verify), 'sm', { title: 'the read-only check that the change is live' }));
+  if (t.script) b.push(el('span', { class: 'muted small' }, 'runs'), scriptLink(t.script), el('span', { class: 'mono small', title: 'the arguments it always gets, before any given after --' }, t.script_args));
+  if (t.verify && !t.script) b.push(btn(t.verify, () => openFile(t, t.verify), 'sm', { title: 'the read-only check that the change is live' }));
   b.push(btn('meta.json', () => openFile(t, 'meta.json'), 'sm'));
-  if (t.kind !== 'plan') b.push(btn('tests', () => openFile(t, 'test_main.py'), 'sm'));
+  if (t.kind !== 'plan' && !t.script) b.push(btn('tests', () => openFile(t, 'test_main.py'), 'sm'));
   return b;
+}
+function limitsText(t) {
+  const l = t.limits || {}, parts = [];
+  if (l.timeout_s) parts.push(`timeout ${l.timeout_s} s`);
+  if (l.max_output_mb) parts.push(`output cap ${l.max_output_mb} MB`);
+  return parts.length ? el('span', { class: 'muted', title: 'limits from meta.json' }, parts.join(', ')) : null;
 }
 export function renderTaskPane(t) {
   const parts = [], closable = t.kind !== 'general' && !t.archived;
@@ -53,7 +60,7 @@ export function renderTaskPane(t) {
     parts.push(el('div', { class: 'pane-name' }, tick(t), ' ', shortName(t.id)));
     parts.push(el('div', { class: `status-words ${words.tone}` }, isDeciding(t.id) ? [el('span', { class: 'spin' }), 'Deciding…'] : words.text));
     parts.push(el('div', {}, t.purpose || el('span', { class: 'faint' }, 'no purpose')));
-    parts.push(el('div', { class: 'line small', style: 'margin-top:4px' }, t.changes_prod ? tag('changes production', 'warn') : null, el('span', { class: 'muted' }, 'created ', when(t.created)), threadLink));
+    parts.push(el('div', { class: 'line small', style: 'margin-top:4px' }, t.changes_prod ? tag('changes production', 'warn') : null, el('span', { class: 'muted' }, 'created ', when(t.created)), threadLink, limitsText(t)));
     parts.push(el('h4', {}, 'What happened'));
     parts.push(renderWhatHappened(t));
     parts.push(renderCode(t));
@@ -75,7 +82,7 @@ export function renderTaskPane(t) {
   parts.push(el('div', {}, t.purpose || el('span', { class: 'faint' }, 'no purpose')));
   parts.push(el('div', { class: 'line small', style: 'margin-top:6px' }, t.kind && t.kind !== 'task' ? tag(t.kind, 'accent') : null, prodMarker(t), t.area ? tag(t.area) : null,
     t.settled ? el('span', { class: 'tick done', title: 'settled' }, TICK.done) : null,
-    el('span', { class: 'muted' }, 'created ', when(t.created)), t.author ? el('span', { class: 'muted' }, `by ${t.author}`) : null, threadLink));
+    el('span', { class: 'muted' }, 'created ', when(t.created)), t.author ? el('span', { class: 'muted' }, `by ${t.author}`) : null, threadLink, limitsText(t)));
   const chips = renderChips(t); if (chips) parts.push(chips);
   parts.push(el('div', { class: 'line small' }, el('span', { class: 'muted' }, statsText(t.stats, t.changes_prod)), chipsRow(agentChips(t.agents))));
   if ((t.meta_errors || []).length) parts.push(el('div', { class: 'err small' }, 'meta.json: ', t.meta_errors.join('; ')));
@@ -111,10 +118,11 @@ function renderTaskDetails(t, closable) {
     t.author ? el('span', { class: 'muted' }, `by ${t.author}`) : null));
   if (!S.dev) { const chips = renderChips(t); if (chips) parts.push(chips); parts.push(el('div', { class: 'muted small' }, statsText(t.stats, t.changes_prod))); }
   if (closable) {
-    parts.push(el('h4', {}, 'Run it'));
+    parts.push(el('h4', {}, retired(t) ? 'Reopen it' : 'Run it'));
     const modes = t.changes_prod ? ['dry', 'apply'] : ['read']; if (t.verify) modes.push('verify');
+    const cmds = retired(t) ? [`opsquire reopen ${t.id} --note "why"`] : modes.map(m => runCommand(t.id, m));
     if (S.dev) parts.push(el('div', { class: 'actions' }, runActions(t)));
-    parts.push(el('div', { class: 'cmds' }, modes.map(m => { const c = runCommand(t.id, m); return el('span', { class: 'cmd' }, el('span', {}, c), btn('copy', () => copyText(c), 'sm', { title: 'copy to clipboard' })); })));
+    parts.push(el('div', { class: 'cmds' }, cmds.map(c => el('span', { class: 'cmd' }, el('span', {}, c), btn('copy', () => copyText(c), 'sm', { title: 'copy to clipboard' })))));
     const js = jobs().filter(j => j.task_id === t.id);
     if (js.length) parts.push(el('div', { class: 'line small' }, el('span', { class: 'muted' }, 'jobs'), js.map(j => btn(`${j.mode} ${jobLabel(j)}`, () => openJob(j.job_id), 'sm'))));
     const judge = lastJudgeFor(t.id), text = judge && S.judgeText.get(judge.job_id);

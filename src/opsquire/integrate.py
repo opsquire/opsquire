@@ -1,6 +1,7 @@
 """Connect opsquire to the agent tools on this machine: install its skill for Claude Code and Codex, so agents in any
 folder follow the contract, and Claude Code's Stop hook, so a session reads the runs it handed over and leaves no task
-it wrote unhanded; and make the home a local-only git repository (parallel asks work in its worktrees). Idempotent."""
+it wrote unhanded; print the config an MCP client needs for `opsquire mcp`; and make the home a local-only git
+repository (parallel asks work in its worktrees). Idempotent."""
 
 from __future__ import annotations
 
@@ -104,5 +105,14 @@ def install_stop_hook(dry: bool) -> list[str]:
     return lines
 
 
+def mcp_config() -> str:
+    """The MCP server entry for `opsquire mcp`, for the operator to add to a client; no agent's config is written. Not
+    named "opsquire", the approval server's name in ask agents' configs."""
+    command = own_command()
+    argv = [command, "mcp"] if Path(command).is_file() else [sys.executable, "-m", "opsquire", "mcp"]
+    server = {"type": "stdio", "command": argv[0], "args": argv[1:]}
+    return "mcp server, for an MCP client's config: " + json.dumps({"mcpServers": {"opsquire-mcp": server}})
+
+
 def integrate(dry: bool) -> list[str]:
-    return [*install_skill(dry), *install_stop_hook(dry), ensure_repo(home_dir(), dry)]
+    return [*install_skill(dry), *install_stop_hook(dry), mcp_config(), ensure_repo(home_dir(), dry)]

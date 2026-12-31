@@ -125,6 +125,16 @@ def holders() -> dict[str, list[Holder]]:
     return {t: [Holder(**h) for h in hs] for t, hs in held.items()}
 
 
+def blocking(targets: list[str], mode: str) -> list[Holder]:
+    """The live runs a run asking for a `mode` hold on these targets would clash with now. Only reads: nothing is
+    reclaimed or put in line."""
+    found: dict[str, Holder] = {}
+    for target, hs in holders().items():
+        if any(overlaps(target, x) for x in targets):
+            found |= {h.run_id: h for h in hs if clashes(mode, h.mode) and h.alive()}
+    return list(found.values())
+
+
 def acquire(
     targets: list[str], me: Holder, break_lock: bool, wait: bool = False
 ) -> tuple[list[Holder], list[Holder], list[Holder], dict[str, int]]:

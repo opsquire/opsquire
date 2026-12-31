@@ -31,6 +31,7 @@ from .model import (
     load_task,
     now,
     read_json,
+    runnable_script,
     task_folder,
     undeclared_generals,
     write_json,
@@ -201,6 +202,33 @@ def typed_input(task: Task) -> tuple[list[str], list[str]]:
     return errors, notes
 
 
+def script_errors(task: Task) -> list[str]:
+    """Why a code-free task cannot run the general script it names as both stand, each with its fix: the script must
+    be marked `runnable`, and its own meta.json says in which modes it runs (`changes_prod`, `verify`)."""
+    meta = task.meta
+    if meta is None or not meta.script:
+        return []
+    try:
+        script = runnable_script(meta.script)
+    except OpsquireError as e:
+        return [f"error: {e}"]
+    errors = []
+    where = f"general/{script.id}"
+    if meta.changes_prod != script.changes_prod:
+        does = "changes production" if script.changes_prod else "only reads"
+        errors.append(
+            f"error: {where} {does} (changes_prod in its meta.json), and a task that only runs it does the same: set "
+            f"this task's changes_prod to {str(script.changes_prod).lower()}, or correct {where}/meta.json"
+        )
+    if meta.verify not in (None, script.verify):
+        has = f"is {script.verify!r}" if script.verify else "is not declared"
+        errors.append(
+            f"error: verify {meta.verify!r} is not the verify check of {where}, which {has} (verify in its meta.json):"
+            " a task that only runs it has that check or none"
+        )
+    return errors
+
+
 def _lint_task(task: Task) -> LintResult:
     content_hash = task.content_hash()
     if task.errors or task.meta is None:
@@ -229,6 +257,9 @@ def _lint_task(task: Task) -> LintResult:
             f"error: the scripts name general scripts that no `uses` lists: {', '.join(undeclared)}; add them to "
             "`uses` in meta.json (the run refuses the task until then)"
         )
+    unrunnable = script_errors(task)
+    ok &= not unrunnable
+    parts += unrunnable
     if py:
         ruff, mypy = find_tool("ruff"), find_tool("mypy")
         if not ruff or not mypy:

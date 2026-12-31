@@ -11,9 +11,9 @@ import re
 import sys
 from typing import Any
 
-from . import contract, isolate, reads, share
+from . import contract, creds, isolate, reads, share
 from .integrate import HOOK_MARK, claude_skill_files
-from .model import author_key, home_dir, main_home, now, parse_iso, read_json, shared_home, var_dir
+from .model import author_key, config_path, home_dir, main_home, now, parse_iso, read_json, shared_home, var_dir
 from .ui import HEALTH_STALE_S
 
 OK, WARN, FIX = "ok", "WARN", "FIX"
@@ -123,6 +123,13 @@ def isolation_check() -> tuple[str, str]:
     )
 
 
+def mask_check() -> tuple[bool, str]:
+    custom, bad = creds.mask_patterns()
+    if bad:
+        return False, f"mask patterns: {'; '.join(bad)} in {config_path()}; such an entry masks nothing"
+    return True, "mask patterns: the built-in ones" + (f" and {len(custom)} from {config_path()}" if custom else "")
+
+
 def report(author: str) -> tuple[bool, list[str]]:
     checks = [console_check(), hook_check(), libraries_check()]
     if shared_home(main_home()):
@@ -135,6 +142,7 @@ def report(author: str) -> tuple[bool, list[str]]:
         "edited": contract.EDITED,
     }
     checks.append((state == "current", f"contract: {says[state]}"))
+    checks.append(mask_check())
     if author_key(author):
         unread = reads.unread_results(author)
         checks.append((True, f"author: {author}"))
